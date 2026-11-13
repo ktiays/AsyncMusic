@@ -5,6 +5,7 @@
 
 import SwiftUI
 #if os(macOS)
+import Carbon
 import SettingsKit
 #endif
 
@@ -42,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: StatusItemController?
     private var mainWindow: MainWindowController?
     private let dockIcon = DockIconPolicy()
+    private var isStoppingServer = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         dockIcon.start()
@@ -95,6 +97,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// keeps running, in the menu bar or the Dock.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Logging out, restarting, and shutting down already end the server's GUI session.
+        if let reason = NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason)),
+           [kAEQuitAll, kAEShutDown, kAERestart, kAEReallyLogOut].contains(reason.enumCodeValue) {
+            return .terminateNow
+        }
+        if isStoppingServer { return .terminateLater }
+        guard client.isEnabled else { return .terminateNow }
+
+        let alert = NSAlert()
+        alert.messageText = "Quit AsyncMusic Server too?"
+        alert.informativeText = "Keep the server running to continue listening for shares, playing audio, and sharing this Mac’s audio. If you quit the server, it starts again the next time you open AsyncMusic."
+        alert.addButton(withTitle: "Quit App Only")
+        alert.addButton(withTitle: "Quit App and Server")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        sender.activate()
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .terminateNow
+        case .alertSecondButtonReturn:
+            isStoppingServer = true
+            Task {
+                do {
+                    try await client.stopForQuit()
+                    sender.reply(toApplicationShouldTerminate: true)
+                } catch {
+                    isStoppingServer = false
+                    sender.reply(toApplicationShouldTerminate: false)
+                    let failure = NSAlert(error: error)
+                    failure.messageText = "Couldn’t quit AsyncMusic Server"
+                    failure.runModal()
+                }
+            }
+            return .terminateLater
+        default:
+            return .terminateCancel
+        }
     }
 
     func openDiagnostics() {

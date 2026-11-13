@@ -68,7 +68,7 @@ struct SettingsContent: View {
                 if let error = client.loginItemError {
                     Text(error).foregroundStyle(.red)
                 } else {
-                    Text("The server listens for shares and alerts you after you quit AsyncMusic, until you log out. Turned off, this Mac stops listening and sharing until you turn it back on.")
+                    Text("When you quit AsyncMusic, you can keep the server listening for shares and showing alerts until you log out. Turned off, this Mac stops listening and sharing until you turn it back on.")
                 }
             }
             Section {
@@ -106,7 +106,7 @@ struct SettingsContent: View {
                     Button("Quit") { NSApp.terminate(nil) }
                 }
             } footer: {
-                Text("Quitting closes AsyncMusic. AsyncMusic Server keeps listening for shares until you log out, unless you turn it off in General.")
+                Text("When you quit, you can keep AsyncMusic Server running or quit it too.")
             }
         }
     }

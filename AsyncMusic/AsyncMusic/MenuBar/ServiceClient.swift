@@ -42,6 +42,8 @@ final class ServiceClient {
     @ObservationIgnored private var statusItemFrame: CGRect?
     @ObservationIgnored private var isPanelVisible = false
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var launchTask: Task<Void, Never>?
+    @ObservationIgnored private var isQuitting = false
     /// Connections that ended before the server said anything, in a row.
     @ObservationIgnored private var failedConnections = 0
     /// Set once the app has replaced an outdated server, so a server that still looks different
@@ -82,6 +84,21 @@ final class ServiceClient {
                     log.error("\(error.localizedDescription, privacy: .public)")
                 }
             }
+        }
+    }
+
+    /// Stops the server for this quit without changing whether it starts next time.
+    func stopForQuit() async throws {
+        isQuitting = true
+        disconnect()
+        // Let an in-flight launch finish before unloading its job.
+        await launchTask?.value
+        do {
+            try await Task.detached { try ServiceLauncher.stop() }.value
+        } catch {
+            isQuitting = false
+            launch()
+            throw error
         }
     }
 
@@ -196,12 +213,13 @@ final class ServiceClient {
 
     /// Loads the server's job unless it is loaded, then connects.
     private func launch() {
+        guard !isQuitting else { return }
         status = .starting
         let executable = serverExecutable
-        Task {
+        launchTask = Task {
             do {
                 try await Task.detached { try ServiceLauncher.start(executable: executable) }.value
-                guard isEnabled else { return }
+                guard isEnabled, !isQuitting else { return }
                 connect()
             } catch {
                 log.error("\(error.localizedDescription, privacy: .public)")
@@ -212,16 +230,17 @@ final class ServiceClient {
 
     /// Unloads whatever server is running and starts this app's.
     private func relaunch() {
+        guard !isQuitting else { return }
         disconnect()
         status = .starting
         let executable = serverExecutable
-        Task {
+        launchTask = Task {
             do {
                 try await Task.detached {
                     try ServiceLauncher.stop()
                     try ServiceLauncher.start(executable: executable)
                 }.value
-                guard isEnabled else { return }
+                guard isEnabled, !isQuitting else { return }
                 connect()
             } catch {
                 log.error("\(error.localizedDescription, privacy: .public)")
@@ -233,7 +252,7 @@ final class ServiceClient {
     // MARK: - Connection
 
     private func connect() {
-        guard connection == nil, isEnabled else { return }
+        guard connection == nil, isEnabled, !isQuitting else { return }
         let connection = NSXPCConnection(machServiceName: AsyncMusicService.machServiceName)
         connection.setCodeSigningRequirement(AsyncMusicService.codeSigningRequirement(identifier: AsyncMusicService.serverBundleIdentifier))
         connection.remoteObjectInterface = NSXPCInterface(with: ServerXPC.self)
