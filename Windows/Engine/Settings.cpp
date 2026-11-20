@@ -13,6 +13,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <random>
 
 #include "Text.h"
@@ -83,6 +84,55 @@ double manualOffset() {
 
 void setManualOffset(double milliseconds) {
     write(L"ManualOffset", REG_BINARY, &milliseconds, sizeof(milliseconds));
+}
+
+double volume() {
+    return std::clamp(read<double>(L"Volume", REG_BINARY).value_or(1), 0.0, 1.0);
+}
+
+void setVolume(double volume) {
+    volume = std::clamp(volume, 0.0, 1.0);
+    write(L"Volume", REG_BINARY, &volume, sizeof(volume));
+}
+
+bool alertsEnabled() {
+    // 0: show an alert, 1: only list the share.
+    return read<uint64_t>(L"AlertBehavior", REG_QWORD).value_or(0) == 0;
+}
+
+void setAlertsEnabled(bool enabled) {
+    const uint64_t behavior = enabled ? 0 : 1;
+    write(L"AlertBehavior", REG_QWORD, &behavior, sizeof(behavior));
+}
+
+namespace {
+constexpr size_t kMaximumRecentFiles = 8;
+}  // namespace
+
+std::vector<std::wstring> recentFiles() {
+    std::vector<std::wstring> files;
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kKey, L"RecentFiles", RRF_RT_REG_MULTI_SZ, nullptr, nullptr, &size) != ERROR_SUCCESS || size == 0) return files;
+    std::wstring buffer(size / sizeof(wchar_t) + 1, L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, kKey, L"RecentFiles", RRF_RT_REG_MULTI_SZ, nullptr, buffer.data(), &size) != ERROR_SUCCESS) return files;
+    for (const wchar_t* item = buffer.c_str(); *item != 0 && files.size() < kMaximumRecentFiles; item += wcslen(item) + 1) {
+        files.emplace_back(item);
+    }
+    return files;
+}
+
+void addRecentFile(const std::wstring& path) {
+    std::vector<std::wstring> files = recentFiles();
+    files.erase(std::remove_if(files.begin(), files.end(), [&](const std::wstring& file) { return _wcsicmp(file.c_str(), path.c_str()) == 0; }), files.end());
+    files.insert(files.begin(), path);
+    if (files.size() > kMaximumRecentFiles) files.resize(kMaximumRecentFiles);
+    std::wstring value;
+    for (const std::wstring& file : files) {
+        value += file;
+        value.push_back(L'\0');
+    }
+    value.push_back(L'\0');
+    write(L"RecentFiles", REG_MULTI_SZ, value.c_str(), static_cast<DWORD>(value.size() * sizeof(wchar_t)));
 }
 
 namespace {

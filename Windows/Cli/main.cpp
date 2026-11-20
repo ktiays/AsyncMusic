@@ -5,25 +5,28 @@
 
 // Runs the Windows engine without UI, for testing over ssh:
 //
-//     asyncmusic-cli list [seconds]
-//     asyncmusic-cli join <leader name | ip:port> [--seconds N] [--offset ms] [--no-audio]
-//     asyncmusic-cli host [audio file] [--seconds N] [--stereo] [--channel-test]
+//     asyncmusic-cli listen [--seconds N] [--join <share name> | --join-first] [--channel left|right] [--only-list] [--no-audio]
+//     asyncmusic-cli join <share name | ip:port> [--seconds N] [--channel left|right] [--offset ms] [--no-audio]
+//     asyncmusic-cli share <audio file> [--seconds N] [--stereo]
+//
+// Listening needs inbound UDP on the share discovery port (41750) and sharing needs inbound UDP
+// and TCP on ports the system picks, so other devices only reach a command line tool that the
+// firewall lets through.
 
 #include <windows.h>
 
-#include <asyncmusic/host_clock.hpp>
 #include <asyncmusic/session.hpp>
+#include <asyncmusic/share_center.hpp>
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
+#include <optional>
 #include <string>
 #include <thread>
 
 #include "AudioOutput.h"
 #include "Engine.h"
-#include "LeaderBrowser.h"
 #include "Settings.h"
 #include "Text.h"
 
@@ -36,118 +39,161 @@ void sleepSeconds(double seconds) {
     std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
 }
 
-int list(double seconds) {
-    LeaderBrowser browser;
-    if (!browser.start()) {
-        std::printf("%s\n", browser.error().c_str());
-        return 1;
+const char* syncTitle(ShareCenter::SyncStatus status) {
+    switch (status) {
+    case ShareCenter::SyncStatus::connecting: return "connecting";
+    case ShareCenter::SyncStatus::syncing: return "in sync";
+    case ShareCenter::SyncStatus::reconnecting: return "reconnecting";
+    case ShareCenter::SyncStatus::failed: return "failed";
     }
-    sleepSeconds(seconds);
-    for (const auto& leader : browser.leaders()) {
-        const auto address = LeaderBrowser::resolve(leader.instance);
-        std::printf("%s\t%s\n", leader.name.c_str(), address ? address->toString().c_str() : "(unresolved)");
-    }
-    return 0;
+    return "?";
 }
 
-/// Finds a leader by name (or takes an address) and returns how to look it up again.
-ClockSyncFollower::Resolver makeResolver(const std::string& target) {
-    const auto colon = target.rfind(':');
-    if (colon != std::string::npos) {
-        if (auto address = net::Address::fromString(target.substr(0, colon), static_cast<uint16_t>(std::stoi(target.substr(colon + 1))))) {
-            return [address] { return address; };
-        }
+const char* channelTitle(SpeakerChannel channel) {
+    switch (channel) {
+    case SpeakerChannel::full: return "Both Channels";
+    case SpeakerChannel::left: return "Left";
+    case SpeakerChannel::right: return "Right";
     }
-    auto browser = std::make_shared<LeaderBrowser>();
-    browser->start();
-    return [browser, target]() -> std::optional<net::Address> {
-        for (int attempt = 0; attempt < 30; ++attempt) {
-            for (const auto& leader : browser->leaders()) {
-                if (leader.name == target) return LeaderBrowser::resolve(leader.instance);
+    return "?";
+}
+
+/// Prints the session log lines not printed yet (the log keeps the most recent 200).
+void printLog(const GroupSession::Snapshot& state, size_t& printed) {
+    if (state.log.size() < printed) printed = 0;
+    for (size_t i = printed; i < state.log.size(); ++i) std::printf("  | %s\n", state.log[i].text.c_str());
+    printed = state.log.size();
+}
+
+/// Prints the shares heard and the alerts whenever they change.
+void printShares(const ShareCenter::State& state, std::string& printed) {
+    std::string text;
+    for (const auto& share : state.nearby) {
+        text += "  share " + std::to_string(share.id) + ": " + share.info.name + " - " + share.summary() + " @ " + share.address.toString()
+            + (state.joined && state.joined->id == share.id ? " (joined)" : "") + "\n";
+    }
+    for (const auto& alert : state.alerts) text += "  ALERT: " + alert.info.name + " is sharing " + alert.summary() + "\n";
+    if (!state.discoveryError.empty()) text += "  discovery: " + state.discoveryError + "\n";
+    if (text == printed) return;
+    printed = text;
+    std::printf("%s", text.empty() ? "  (no shares nearby)\n" : text.c_str());
+}
+
+void printPlayback(Engine& engine, const ShareCenter::State& shares) {
+    const GroupSession::Snapshot state = engine.session().snapshot();
+    const RenderStats stats = engine.session().renderer().latestStats();
+    const AudioOutput::Status device = engine.output().status();
+    std::printf("%s | %s | %s | err %+.0fus corr %+.0fppm jumps %d | media %.2fs buffered %.2fs gaps %d peak %.2f | %s %.0fHz%s\n",
+        shares.joined ? ("joined " + shares.joined->info.name).c_str() : "not joined", syncTitle(shares.syncStatus), channelTitle(shares.channel),
+        stats.errorMicroseconds, stats.correctionPPM, stats.jumps, stats.mediaSeconds, stats.bufferedSeconds, stats.gaps, stats.outputPeak,
+        device.deviceName.c_str(), device.sampleRate, device.error.empty() ? "" : (" ERROR " + device.error).c_str());
+}
+
+bool timeLeft(std::chrono::steady_clock::time_point start, double seconds) {
+    return seconds <= 0 || std::chrono::steady_clock::now() - start < std::chrono::duration<double>(seconds);
+}
+
+/// Listens for shares, printing them and their alerts; joins one by name, or the first heard.
+int listen(double seconds, const std::string& joinName, bool joinFirst, bool alerts, bool audio, double offset, std::optional<SpeakerChannel> side) {
+    Engine engine(audio);
+    // An explicit --offset is remembered, like the app's slider.
+    if (offset != engine.manualOffset()) engine.setManualOffset(offset);
+    ShareCenter& center = engine.shares();
+    center.setAlertsEnabled(alerts);
+    center.refresh();
+    std::string printedShares;
+    size_t printedLog = 0;
+    bool joined = false;
+    const auto start = std::chrono::steady_clock::now();
+    while (timeLeft(start, seconds)) {
+        sleepSeconds(1);
+        const ShareCenter::State state = center.state();
+        printShares(state, printedShares);
+        if (!joined && !state.joined) {
+            for (const auto& share : state.nearby) {
+                if (joinFirst || (!joinName.empty() && share.info.name == joinName)) {
+                    std::printf("Joining %s\n", share.info.name.c_str());
+                    center.join(share.id);
+                    joined = true;
+                    break;
+                }
             }
-            sleepSeconds(0.1);
         }
-        return std::nullopt;
-    };
-}
-
-int join(const std::string& target, double seconds, double offset, bool audio) {
-    GroupSession session(settings::deviceIdentity());
-    AudioOutput output(session.renderer());
-    output.setManualOffset(offset);
-    if (audio) output.start();
-    session.setRole(GroupSession::Role::follower);
-    session.follow(target, makeResolver(target));
-
-    size_t printedLog = 0;
-    const auto start = std::chrono::steady_clock::now();
-    while (seconds <= 0 || std::chrono::steady_clock::now() - start < std::chrono::duration<double>(seconds)) {
-        sleepSeconds(1);
-        const GroupSession::Snapshot state = session.snapshot();
-        // New log lines (the log keeps the most recent 200).
-        if (state.log.size() < printedLog) printedLog = 0;
-        for (size_t i = printedLog; i < state.log.size(); ++i) {
-            std::printf("  | %s\n", state.log[i].text.c_str());
+        if (state.joined) {
+            // In a stereo pair, ask for a side once.
+            if (side && state.joinedLayout == SpeakerLayout::stereoPair && state.channel != *side) {
+                std::printf("Asking for the %s channel\n", channelTitle(*side));
+                center.requestChannel(*side);
+                side.reset();
+            }
+            printLog(engine.session().snapshot(), printedLog);
+            printPlayback(engine, state);
         }
-        printedLog = state.log.size();
-
-        const RenderStats stats = session.renderer().latestStats();
-        const AudioOutput::Status device = output.status();
-        std::printf("%s | %s | err %+.0fus corr %+.0fppm jumps %d | media %.2fs buffered %.2fs gaps %d peak %.2f | %s %.0fHz buf %.1fms jitter %.0fus%s\n",
-            state.status.c_str(), session.describe(state.playback.source).c_str(), stats.errorMicroseconds, stats.correctionPPM, stats.jumps,
-            stats.mediaSeconds, stats.bufferedSeconds, stats.gaps, stats.outputPeak, device.deviceName.c_str(), device.sampleRate,
-            device.bufferDuration * 1e3, device.timestampJitter, device.error.empty() ? "" : (" ERROR " + device.error).c_str());
         std::fflush(stdout);
     }
-    output.stop();
     return 0;
 }
 
-/// Leads a group from here: plays `file` (or the metronome, or the channel test) on every
-/// follower that joins, and reports the group every second.
-int host(const std::wstring& file, double seconds, bool stereo, bool channelTest) {
+/// Joins a share by name (waiting for it to be heard) or follows a leader at an address.
+int join(const std::string& target, double seconds, double offset, bool audio, std::optional<SpeakerChannel> side) {
+    const auto colon = target.rfind(':');
+    std::optional<net::Address> address;
+    if (colon != std::string::npos) {
+        address = net::Address::fromString(target.substr(0, colon), static_cast<uint16_t>(std::stoi(target.substr(colon + 1))));
+    }
+    if (!address) return listen(seconds, target, false, false, audio, offset, side);
+
+    Engine engine(audio);
+    if (offset != engine.manualOffset()) engine.setManualOffset(offset);
+    engine.shares().joinAddress(target, *address);
+    if (side) engine.shares().requestChannel(*side);
+    size_t printedLog = 0;
+    const auto start = std::chrono::steady_clock::now();
+    while (timeLeft(start, seconds)) {
+        sleepSeconds(1);
+        printLog(engine.session().snapshot(), printedLog);
+        printPlayback(engine, engine.shares().state());
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+/// Shares an audio file: leads, plays it on every device that joins, and announces the share.
+int share(const std::wstring& file, double seconds, bool stereo) {
     Engine engine;
-    GroupSession& session = engine.session();
-    engine.setRole(GroupSession::Role::leader);
-    session.setSpeakerLayout(stereo ? SpeakerLayout::stereoPair : SpeakerLayout::everywhere);
-    if (!file.empty()) {
-        engine.loadTrack(file);
-        while (engine.isLoadingTrack()) sleepSeconds(0.1);
-        const auto track = session.snapshot().selectedTrack;
-        if (!track) {
-            std::printf("Could not load the file: %s\n", engine.loadError().c_str());
-            return 1;
-        }
-    }
-    bool started = false;
+    ShareCenter& center = engine.shares();
+    center.setMode(ShareCenter::Mode::share);
+    center.setLayout(stereo ? SpeakerLayout::stereoPair : SpeakerLayout::everywhere);
+    engine.shareFile(file);
+    center.startSharing();
     size_t printedLog = 0;
     const auto start = std::chrono::steady_clock::now();
-    while (seconds <= 0 || std::chrono::steady_clock::now() - start < std::chrono::duration<double>(seconds)) {
+    while (timeLeft(start, seconds)) {
         sleepSeconds(1);
-        const GroupSession::Snapshot state = session.snapshot();
-        // Start once someone joined (or after a few seconds alone).
-        if (!started && (!state.members.empty() || std::chrono::steady_clock::now() - start > std::chrono::seconds(8))) {
-            started = true;
-            session.play(channelTest ? kPlaybackSourceChannelTest : state.selectedTrack ? state.selectedTrack->id : kPlaybackSourceMetronome);
+        const ShareCenter::State state = center.state();
+        const GroupSession::Snapshot session = engine.session().snapshot();
+        printLog(session, printedLog);
+        std::string listeners;
+        for (const auto& listener : state.listeners) {
+            listeners += listener.name + (listener.channel ? std::string(" [") + channelTitle(*listener.channel) + "]" : "") + "; ";
         }
-        if (state.log.size() < printedLog) printedLog = 0;
-        for (size_t i = printedLog; i < state.log.size(); ++i) std::printf("  | %s\n", state.log[i].text.c_str());
-        printedLog = state.log.size();
-
-        std::string members;
-        for (const auto& member : state.members) {
-            const auto channel = state.activeChannels.find(member.id);
-            members += member.name + (member.isActive ? "" : " (silent)")
-                + (channel == state.activeChannels.end() ? "" : channel->second == SpeakerChannel::left ? " [L]" : " [R]") + "; ";
-        }
-        const RenderStats stats = session.renderer().latestStats();
-        const std::string advertising = engine.advertisingError();
-        std::printf("%s | port %u | %s | %s | err %+.0fus media %.2fs peak %.2f | members: %s%s\n", state.status.c_str(), state.leaderPort,
-            session.describe(state.playback.source).c_str(), state.isPreparingPlayback ? "preparing" : "-", stats.errorMicroseconds, stats.mediaSeconds,
-            stats.outputPeak, members.empty() ? "none" : members.c_str(), advertising.empty() ? "" : (" | mDNS: " + advertising).c_str());
+        const RenderStats stats = engine.session().renderer().latestStats();
+        std::printf("%s | port %u | %s | media %.2fs peak %.2f | Listening · %zu: %s\n", state.isSharing ? "sharing" : "not sharing", session.leaderPort,
+            state.shareProblem.empty() ? "playing" : state.shareProblem.c_str(), stats.mediaSeconds, stats.outputPeak, state.listeners.size(),
+            listeners.empty() ? "none" : listeners.c_str());
         std::fflush(stdout);
     }
+    center.stopSharing();
+    // Lets the goodbyes go out.
+    sleepSeconds(1);
     return 0;
+}
+
+void usage() {
+    std::printf("usage:\n"
+                "  asyncmusic-cli listen [--seconds N] [--join <share name> | --join-first] [--channel left|right] [--only-list] [--no-audio]\n"
+                "  asyncmusic-cli join <share name | ip:port> [--seconds N] [--channel left|right] [--offset ms] [--no-audio]\n"
+                "  asyncmusic-cli share <audio file> [--seconds N] [--stereo]\n");
 }
 
 }  // namespace
@@ -155,34 +201,37 @@ int host(const std::wstring& file, double seconds, bool stereo, bool channelTest
 int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
-    if (argc >= 2 && std::strcmp(argv[1], "list") == 0) {
-        return list(argc >= 3 ? std::atof(argv[2]) : 3);
+    if (argc < 2) {
+        usage();
+        return 2;
     }
-    if (argc >= 3 && std::strcmp(argv[1], "join") == 0) {
-        double seconds = 0;
-        double offset = settings::manualOffset();
-        bool audio = true;
-        for (int i = 3; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) seconds = std::atof(argv[++i]);
-            else if (std::strcmp(argv[i], "--offset") == 0 && i + 1 < argc) offset = std::atof(argv[++i]);
-            else if (std::strcmp(argv[i], "--no-audio") == 0) audio = false;
+    const std::string command = argv[1];
+    double seconds = 0;
+    double offset = settings::manualOffset();
+    bool audio = true;
+    bool alerts = true;
+    bool joinFirst = false;
+    bool stereo = false;
+    std::string joinName;
+    std::string positional;
+    std::optional<SpeakerChannel> side;
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) seconds = std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--offset") == 0 && i + 1 < argc) offset = std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--join") == 0 && i + 1 < argc) joinName = argv[++i];
+        else if (std::strcmp(argv[i], "--join-first") == 0) joinFirst = true;
+        else if (std::strcmp(argv[i], "--only-list") == 0) alerts = false;
+        else if (std::strcmp(argv[i], "--no-audio") == 0) audio = false;
+        else if (std::strcmp(argv[i], "--stereo") == 0) stereo = true;
+        else if (std::strcmp(argv[i], "--channel") == 0 && i + 1 < argc) {
+            const std::string value = argv[++i];
+            side = value == "right" || value == "R" ? SpeakerChannel::right : SpeakerChannel::left;
         }
-        return join(argv[2], seconds, offset, audio);
+        else positional = argv[i];
     }
-    if (argc >= 2 && std::strcmp(argv[1], "host") == 0) {
-        std::wstring file;
-        double seconds = 0;
-        bool stereo = false;
-        bool channelTest = false;
-        for (int i = 2; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) seconds = std::atof(argv[++i]);
-            else if (std::strcmp(argv[i], "--stereo") == 0) stereo = true;
-            else if (std::strcmp(argv[i], "--channel-test") == 0) channelTest = true;
-            else file = toUTF16(argv[i]);
-        }
-        return host(file, seconds, stereo, channelTest);
-    }
-    std::printf("usage:\n  asyncmusic-cli list [seconds]\n  asyncmusic-cli join <leader name | ip:port> [--seconds N] [--offset ms] [--no-audio]\n"
-                "  asyncmusic-cli host [audio file] [--seconds N] [--stereo] [--channel-test]\n");
+    if (command == "listen") return listen(seconds, joinName, joinFirst, alerts, audio, offset, side);
+    if (command == "join" && !positional.empty()) return join(positional, seconds, offset, audio, side);
+    if (command == "share" && !positional.empty()) return share(toUTF16(positional), seconds, stereo);
+    usage();
     return 2;
 }

@@ -19,6 +19,7 @@
 #include <format>
 
 #include "Settings.h"
+#include "Text.h"
 
 using namespace std::chrono_literals;
 using namespace winrt;
@@ -26,11 +27,18 @@ using Windows::Foundation::IInspectable;
 using namespace Microsoft::UI::Xaml;
 using namespace Microsoft::UI::Xaml::Controls;
 using namespace Microsoft::UI::Xaml::Media;
+using namespace Microsoft::Windows::AppNotifications;
+using namespace Microsoft::Windows::AppNotifications::Builder;
 using asyncmusic::GroupSession;
+using asyncmusic::ShareCenter;
 
 namespace winrt::AsyncMusic::implementation {
 
 namespace {
+
+/// How long an alert stays up unanswered, as on the Mac.
+constexpr auto kAlertDuration = 12s;
+constexpr const wchar_t* kNotificationGroup = L"shares";
 
 hstring text(const std::string& utf8) {
     return to_hstring(utf8);
@@ -40,8 +48,8 @@ Brush themeBrush(const wchar_t* key) {
     return Application::Current().Resources().Lookup(box_value(key)).as<Brush>();
 }
 
-SolidColorBrush colorBrush(uint8_t r, uint8_t g, uint8_t b) {
-    return SolidColorBrush(Microsoft::UI::ColorHelper::FromArgb(255, r, g, b));
+Style resourceStyle(const wchar_t* key) {
+    return Application::Current().Resources().Lookup(box_value(key)).as<Style>();
 }
 
 enum class Tone { good, pending, bad, neutral };
@@ -66,7 +74,7 @@ const char* layoutTitle(asyncmusic::SpeakerLayout layout) {
 
 const char* channelTitle(asyncmusic::SpeakerChannel channel) {
     switch (channel) {
-    case asyncmusic::SpeakerChannel::full: return "Full Mix";
+    case asyncmusic::SpeakerChannel::full: return "Both Channels";
     case asyncmusic::SpeakerChannel::left: return "Left";
     case asyncmusic::SpeakerChannel::right: return "Right";
     }
@@ -93,6 +101,18 @@ const char* verdictTitle(asyncmusic::ClockVerdict verdict) {
     return "?";
 }
 
+/// A picture of the sharing device: a laptop, a desktop, a phone or a tablet.
+const wchar_t* deviceGlyph(asyncmusic::ShareDeviceKind kind) {
+    switch (kind) {
+    case asyncmusic::ShareDeviceKind::laptop: return L"";
+    case asyncmusic::ShareDeviceKind::desktop: return L"";
+    case asyncmusic::ShareDeviceKind::phone: return L"";
+    case asyncmusic::ShareDeviceKind::tablet: return L"";
+    case asyncmusic::ShareDeviceKind::unknown: break;
+    }
+    return L"";
+}
+
 std::string timeOfDay(std::chrono::system_clock::time_point date) {
     const std::time_t time = std::chrono::system_clock::to_time_t(date);
     std::tm local{};
@@ -100,6 +120,15 @@ std::string timeOfDay(std::chrono::system_clock::time_point date) {
     char buffer[16];
     std::strftime(buffer, sizeof(buffer), "%H:%M:%S", &local);
     return buffer;
+}
+
+std::string minutesAndSeconds(double seconds) {
+    const int total = static_cast<int>(std::max(seconds, 0.0));
+    return std::format("{}:{:02}", total / 60, total % 60);
+}
+
+int64_t steadyNanoseconds() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 /// A row of a diagnostics card: the label on the left, the returned value on the right.
@@ -125,30 +154,57 @@ TextBlock addRow(StackPanel const& panel, hstring const& label) {
     return value;
 }
 
-std::string minutesAndSeconds(double seconds) {
-    const int total = static_cast<int>(std::max(seconds, 0.0));
-    return std::format("{}:{:02}", total / 60, total % 60);
-}
-
-Style resourceStyle(const wchar_t* key) {
-    return Application::Current().Resources().Lookup(box_value(key)).as<Style>();
-}
-
-/// A speaker badge's color: blue for left, orange for right, gray for the full mix.
-Brush channelBrush(asyncmusic::SpeakerChannel channel) {
-    switch (channel) {
-    case asyncmusic::SpeakerChannel::left: return colorBrush(0x00, 0x78, 0xD4);
-    case asyncmusic::SpeakerChannel::right: return colorBrush(0xF7, 0x63, 0x0C);
-    case asyncmusic::SpeakerChannel::full: break;
-    }
-    return themeBrush(L"SubtleFillColorSecondaryBrush");
-}
-
 void addHeader(StackPanel const& panel, hstring const& title) {
     TextBlock header;
     header.Text(title);
-    header.Style(Application::Current().Resources().Lookup(box_value(L"BodyStrongTextBlockStyle")).as<Style>());
+    header.Style(resourceStyle(L"BodyStrongTextBlockStyle"));
     panel.Children().Append(header);
+}
+
+Grid columns(std::initializer_list<GridLength> widths, double spacing) {
+    Grid grid;
+    grid.ColumnSpacing(spacing);
+    for (const GridLength& width : widths) {
+        ColumnDefinition column;
+        column.Width(width);
+        grid.ColumnDefinitions().Append(column);
+    }
+    return grid;
+}
+
+/// A rounded tile with a device's picture.
+Border deviceTile(asyncmusic::ShareDeviceKind kind, double size) {
+    Border tile;
+    tile.Width(size);
+    tile.Height(size);
+    tile.CornerRadius(CornerRadiusHelper::FromUniformRadius(size * 0.23));
+    tile.Background(themeBrush(L"SubtleFillColorSecondaryBrush"));
+    FontIcon icon;
+    icon.Glyph(deviceGlyph(kind));
+    icon.FontSize(size * 0.45);
+    icon.Foreground(themeBrush(L"AccentTextFillColorPrimaryBrush"));
+    tile.Child(icon);
+    return tile;
+}
+
+/// A share's name over a line about it, both cut short to fit.
+StackPanel shareLabels(const std::string& name, const std::string& detail, bool large) {
+    StackPanel labels;
+    labels.Spacing(2);
+    labels.VerticalAlignment(VerticalAlignment::Center);
+    TextBlock title;
+    title.Text(text(name));
+    title.Style(resourceStyle(L"BodyStrongTextBlockStyle"));
+    title.TextTrimming(TextTrimming::CharacterEllipsis);
+    title.TextWrapping(TextWrapping::NoWrap);
+    TextBlock subtitle;
+    subtitle.Text(text(detail));
+    subtitle.Style(resourceStyle(large ? L"SecondaryBodyStyle" : L"SecondaryCaptionStyle"));
+    subtitle.TextTrimming(TextTrimming::CharacterEllipsis);
+    subtitle.TextWrapping(TextWrapping::NoWrap);
+    labels.Children().Append(title);
+    labels.Children().Append(subtitle);
+    return labels;
 }
 
 }  // namespace
@@ -156,13 +212,18 @@ void addHeader(StackPanel const& panel, hstring const& title) {
 MainWindow::MainWindow() {
     InitializeComponent();
     engine_ = std::make_unique<asyncmusic::windows::Engine>();
-    engine_->onChange = [this] { dirty_ = true; };
+    engine_->setOnChange([this] { dirty_ = true; });
+    dispatcher_ = Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
     setUpWindow();
     buildDiagnostics();
 
-    isUpdatingOffset_ = true;
+    isUpdatingSettings_ = true;
     offsetSlider().Value(engine_->manualOffset());
-    isUpdatingOffset_ = false;
+    alertBehaviorBox().SelectedIndex(engine_->alertsEnabled() ? 0 : 1);
+    isUpdatingSettings_ = false;
+    isUpdatingVolume_ = true;
+    volumeSlider().Value(std::round(engine_->volume() * 100));
+    isUpdatingVolume_ = false;
     nameBox().Text(text(asyncmusic::windows::settings::customDeviceName().value_or("")));
     nameBox().PlaceholderText(text(engine_->session().snapshot().identity.name));
 
@@ -170,17 +231,43 @@ MainWindow::MainWindow() {
     timer_.Interval(100ms);
     timer_.Tick([this](auto&&, auto&&) { tick(); });
     timer_.Start();
+    alertTimer_ = DispatcherQueue().CreateTimer();
+    alertTimer_.IsRepeating(false);
+    alertTimer_.Interval(kAlertDuration);
+    alertTimer_.Tick([this](auto&&, auto&&) {
+        // Unanswered: the shares stay listed under Listen.
+        alertCard().Visibility(Visibility::Collapsed);
+        if (engine_) engine_->shares().dismissAlerts();
+    });
 
+    // Showing the window (or bringing it back) counts as looking at the list of shares.
+    Activated([this](auto&&, WindowActivatedEventArgs const& args) {
+        if (args.WindowActivationState() != WindowActivationState::Deactivated && engine_ && alertCard().Visibility() != Visibility::Visible) {
+            engine_->shares().refresh();
+        }
+    });
     Closed([this](auto&&, auto&&) {
         timer_.Stop();
+        alertTimer_.Stop();
+        if (notificationsAvailable_) {
+            try {
+                AppNotificationManager::Default().RemoveAllAsync();
+                AppNotificationManager::Default().Unregister();
+            } catch (hresult_error const&) {
+            }
+        }
         engine_.reset();
     });
-    show(Page::welcome);
-    openFileFromCommandLine();
+    show(Page::main);
     tick();
+    // Not from the constructor: these take references to the window.
+    dispatcher_.TryEnqueue([this] {
+        setUpNotifications();
+        openFileFromCommandLine();
+    });
 }
 
-/// `AsyncMusic.exe <audio file>` (as with "Open with"): host, with that file chosen.
+/// `AsyncMusic.exe <audio file>` (as with "Open with"): Share, with that file chosen.
 void MainWindow::openFileFromCommandLine() {
     int count = 0;
     LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -189,14 +276,13 @@ void MainWindow::openFileFromCommandLine() {
     LocalFree(arguments);
     const DWORD attributes = path.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return;
-    engine_->setRole(GroupSession::Role::leader);
-    show(Page::host);
-    engine_->loadTrack(path);
+    requestMode(Mode::share);
+    engine_->shareFile(path);
 }
 
 void MainWindow::setUpWindow() {
     ExtendsContentIntoTitleBar(true);
-    SetTitleBar(dragRegion());
+    SetTitleBar(titleBar());
     auto window = AppWindow();
     window.TitleBar().PreferredHeightOption(Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
 
@@ -204,10 +290,65 @@ void MainWindow::setUpWindow() {
     HWND handle = nullptr;
     this->try_as<::IWindowNative>()->get_WindowHandle(&handle);
     const double scale = (handle != nullptr ? GetDpiForWindow(handle) : 96) / 96.0;
-    window.Resize({static_cast<int32_t>(520 * scale), static_cast<int32_t>(780 * scale)});
+    window.Resize({static_cast<int32_t>(760 * scale), static_cast<int32_t>(600 * scale)});
     if (auto presenter = window.Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>()) {
-        presenter.PreferredMinimumWidth(static_cast<int32_t>(400 * scale));
-        presenter.PreferredMinimumHeight(static_cast<int32_t>(520 * scale));
+        presenter.PreferredMinimumWidth(static_cast<int32_t>(640 * scale));
+        presenter.PreferredMinimumHeight(static_cast<int32_t>(480 * scale));
+    }
+}
+
+/// Alerts for windows not in front go out as Windows notifications with a Join button. The app
+/// is unpackaged, so it registers itself (with its executable) as the notifications' handler;
+/// a click while it runs arrives here, one after it quit starts it again.
+void MainWindow::setUpNotifications() {
+    try {
+        if (!AppNotificationManager::IsSupported()) return;
+        auto manager = AppNotificationManager::Default();
+        manager.NotificationInvoked([weak = get_weak()](auto&&, AppNotificationActivatedEventArgs const& args) {
+            if (auto self = weak.get()) self->handleNotification(args.Arguments());
+        });
+        manager.Register();
+        notificationsAvailable_ = true;
+        // Started by a click on a notification from an earlier run.
+        const auto activation = Microsoft::Windows::AppLifecycle::AppInstance::GetCurrent().GetActivatedEventArgs();
+        if (activation && activation.Kind() == Microsoft::Windows::AppLifecycle::ExtendedActivationKind::AppNotification) {
+            handleNotification(activation.Data().as<AppNotificationActivatedEventArgs>().Arguments());
+        }
+    } catch (hresult_error const& error) {
+        OutputDebugStringW((L"AsyncMusic: notifications unavailable: " + error.message() + L"\n").c_str());
+        notificationsAvailable_ = false;
+    }
+}
+
+void MainWindow::handleNotification(Windows::Foundation::Collections::IMap<hstring, hstring> const& arguments) {
+    const hstring action = arguments.HasKey(L"action") ? arguments.Lookup(L"action") : hstring();
+    const hstring share = arguments.HasKey(L"share") ? arguments.Lookup(L"share") : hstring();
+    const auto run = [weak = get_weak(), action, share] {
+        auto self = weak.get();
+        if (!self || !self->engine_) return;
+        if (action == L"join" && !share.empty()) {
+            const uint64_t id = std::wcstoull(share.c_str(), nullptr, 10);
+            const auto state = self->engine_->shares().state();
+            const bool heard = std::any_of(state.nearby.begin(), state.nearby.end(), [&](const ShareCenter::Share& item) { return item.id == id; });
+            if (heard) {
+                self->engine_->shares().join(id);
+            } else {
+                // Just started, or the share is gone (the center ignores shares it hasn't
+                // heard): wait a little for it to be heard.
+                self->joinWhenHeard_ = id;
+                self->joinWhenHeardDeadline_ = steadyNanoseconds() + 8'000'000'000;
+            }
+            self->alertCard().Visibility(Visibility::Collapsed);
+        } else {
+            self->restore();
+        }
+        self->dirty_ = true;
+    };
+    // Clicks arrive on a background thread.
+    if (dispatcher_.HasThreadAccess()) {
+        run();
+    } else {
+        dispatcher_.TryEnqueue(run);
     }
 }
 
@@ -217,16 +358,18 @@ void MainWindow::buildDiagnostics() {
     rows_.device = addRow(generalSection(), L"Device");
     rows_.deviceID = addRow(generalSection(), L"Device ID");
     rows_.status = addRow(generalSection(), L"Status");
+    rows_.mode = addRow(generalSection(), L"Mode");
+    rows_.discovery = addRow(generalSection(), L"Share discovery");
+    rows_.nearby = addRow(generalSection(), L"Shares nearby");
 
-    addHeader(leaderSection(), L"Group");
+    addHeader(leaderSection(), L"Sharing");
     rows_.followers = addRow(leaderSection(), L"Followers");
     rows_.members = addRow(leaderSection(), L"Members");
     rows_.clockPort = addRow(leaderSection(), L"Clock port (UDP)");
-    rows_.advertising = addRow(leaderSection(), L"Advertising");
+    rows_.announcing = addRow(leaderSection(), L"Announced");
 
     addHeader(estimateSection(), L"Clock");
     rows_.connectedTo = addRow(estimateSection(), L"Connected to");
-    rows_.discovered = addRow(estimateSection(), L"Discovered hosts");
     rows_.offset = addRow(estimateSection(), L"Offset");
     rows_.skew = addRow(estimateSection(), L"Skew");
     rows_.leaderClock = addRow(estimateSection(), L"Leader clock");
@@ -249,106 +392,138 @@ void MainWindow::buildDiagnostics() {
     rows_.level = addRow(playbackSection(), L"Output level");
     rows_.buffered = addRow(playbackSection(), L"Buffered ahead");
 
-    addHeader(outputRows(), L"Output");
-    rows_.outputDevice = addRow(outputRows(), L"Device");
-    rows_.outputState = addRow(outputRows(), L"State");
-    rows_.sampleRate = addRow(outputRows(), L"Sample rate");
-    rows_.buffer = addRow(outputRows(), L"Buffer");
-    rows_.streamLatency = addRow(outputRows(), L"Stream latency");
-    rows_.timestampJitter = addRow(outputRows(), L"Timestamp jitter");
+    addHeader(outputSection(), L"Output");
+    rows_.outputDevice = addRow(outputSection(), L"Device");
+    rows_.outputState = addRow(outputSection(), L"State");
+    rows_.sampleRate = addRow(outputSection(), L"Sample rate");
+    rows_.buffer = addRow(outputSection(), L"Buffer");
+    rows_.streamLatency = addRow(outputSection(), L"Stream latency");
+    rows_.timestampJitter = addRow(outputSection(), L"Timestamp jitter");
+    rows_.volume = addRow(outputSection(), L"Volume");
 }
 
 // MARK: - Navigation
 
 void MainWindow::show(Page page) {
-    if (page == Page::diagnostics && page_ != Page::diagnostics) pageBeforeDiagnostics_ = page_;
     page_ = page;
-    welcomePage().Visibility(page == Page::welcome ? Visibility::Visible : Visibility::Collapsed);
-    joinPage().Visibility(page == Page::join ? Visibility::Visible : Visibility::Collapsed);
-    hostPage().Visibility(page == Page::host ? Visibility::Visible : Visibility::Collapsed);
+    titleBar().IsBackButtonVisible(page != Page::main);
+    modeBar().Visibility(page == Page::main ? Visibility::Visible : Visibility::Collapsed);
+    settingsButton().Visibility(page == Page::main ? Visibility::Visible : Visibility::Collapsed);
+    settingsPage().Visibility(page == Page::settings ? Visibility::Visible : Visibility::Collapsed);
     diagnosticsPage().Visibility(page == Page::diagnostics ? Visibility::Visible : Visibility::Collapsed);
-    backButton().Visibility(page == Page::diagnostics ? Visibility::Visible : Visibility::Collapsed);
-    diagnosticsButton().Visibility(page == Page::diagnostics ? Visibility::Collapsed : Visibility::Visible);
-    titleText().Text(page == Page::diagnostics ? L"AsyncMusic · Diagnostics" : L"AsyncMusic");
+    if (page == Page::main && engine_) engine_->shares().refresh();
     dirty_ = true;
     drawnRevision_ = 0;
 }
 
-void MainWindow::OnBack(IInspectable const&, RoutedEventArgs const&) {
-    show(pageBeforeDiagnostics_);
+void MainWindow::OnBack(TitleBar const&, IInspectable const&) {
+    show(page_ == Page::diagnostics ? Page::settings : Page::main);
+}
+
+void MainWindow::OnShowSettings(IInspectable const&, RoutedEventArgs const&) {
+    show(Page::settings);
 }
 
 void MainWindow::OnShowDiagnostics(IInspectable const&, RoutedEventArgs const&) {
     show(Page::diagnostics);
 }
 
-void MainWindow::OnJoin(IInspectable const&, RoutedEventArgs const&) {
-    shownLeaders_.clear();
-    hostList().Children().Clear();
-    engine_->setRole(GroupSession::Role::follower);
-    show(Page::join);
+void MainWindow::OnModeChanged(SelectorBar const& sender, SelectorBarSelectionChangedEventArgs const&) {
+    if (isUpdatingMode_ || !engine_) return;
+    requestMode(sender.SelectedItem() == shareItem() ? Mode::share : Mode::listen);
 }
+
+/// Switches modes, first asking when that would end a share being listened to or given.
+void MainWindow::requestMode(Mode mode) {
+    const auto state = engine_->shares().state();
+    if (mode == pendingMode_.value_or(state.mode)) return;
+    if (state.switchInterrupts(mode)) {
+        // The selector stays put until the switch is confirmed.
+        dirty_ = true;
+        confirmModeSwitch(mode);
+        return;
+    }
+    pendingMode_ = mode;
+    engine_->shares().setMode(mode);
+    if (mode == Mode::listen) engine_->shares().refresh();
+    dirty_ = true;
+}
+
+fire_and_forget MainWindow::confirmModeSwitch(Mode mode) {
+    if (isConfirmingMode_) co_return;
+    isConfirmingMode_ = true;
+    auto strong = get_strong();
+    const auto state = engine_->shares().state();
+    std::string message;
+    if (mode == Mode::share) {
+        message = std::format("You’ll stop listening to {}. A PC either listens or shares, not both at once.", state.joined ? state.joined->info.name : "the share");
+    } else {
+        const size_t count = state.listeners.size();
+        message = count == 0 ? "Listening ends this share." : std::format("{} {} listening to you will be disconnected.", count, count == 1 ? "device" : "devices");
+    }
+    ContentDialog dialog;
+    dialog.XamlRoot(Content().XamlRoot());
+    dialog.Style(resourceStyle(L"DefaultContentDialogStyle"));
+    dialog.Title(box_value(mode == Mode::share ? L"Start sharing from this PC?" : L"Stop sharing?"));
+    dialog.Content(box_value(text(message)));
+    dialog.PrimaryButtonText(mode == Mode::share ? L"Leave and Share" : L"Stop and Listen");
+    dialog.CloseButtonText(mode == Mode::share ? L"Keep Listening" : L"Keep Sharing");
+    dialog.DefaultButton(ContentDialogButton::Primary);
+    const ContentDialogResult result = co_await dialog.ShowAsync();
+    isConfirmingMode_ = false;
+    if (result == ContentDialogResult::Primary && engine_) {
+        pendingMode_ = mode;
+        engine_->shares().setMode(mode);
+        if (mode == Mode::listen) engine_->shares().refresh();
+    }
+    dirty_ = true;
+}
+
+// MARK: - Actions
 
 void MainWindow::OnLeave(IInspectable const&, RoutedEventArgs const&) {
-    engine_->setRole(GroupSession::Role::off);
-    show(Page::welcome);
+    engine_->shares().leave();
 }
 
-void MainWindow::OnHost(IInspectable const&, RoutedEventArgs const&) {
-    shownDevices_.clear();
-    engine_->setRole(GroupSession::Role::leader);
-    show(Page::host);
+void MainWindow::OnChannelChanged(IInspectable const&, SelectionChangedEventArgs const&) {
+    if (isUpdatingChannel_ || !engine_) return;
+    const int index = channelPicker().SelectedIndex();
+    if (index < 0) return;
+    engine_->shares().requestChannel(index == 0 ? asyncmusic::SpeakerChannel::left : asyncmusic::SpeakerChannel::right);
+    dirty_ = true;
 }
 
-void MainWindow::OnChooseMusic(IInspectable const&, RoutedEventArgs const&) {
-    if (const auto path = pickAudioFile()) {
-        engine_->loadTrack(*path);
-        dirty_ = true;
-    }
+void MainWindow::OnVolumeChanged(IInspectable const&, Controls::Primitives::RangeBaseValueChangedEventArgs const& args) {
+    if (isUpdatingVolume_ || !engine_) return;
+    engine_->setVolume(args.NewValue() / 100);
 }
 
-void MainWindow::OnPlayStop(IInspectable const&, RoutedEventArgs const&) {
-    const auto state = engine_->session().snapshot();
-    if (state.playback.isPlaying() || state.isPreparingPlayback) {
-        engine_->session().stopPlayback();
-    } else if (state.selectedTrack) {
-        engine_->session().play(state.selectedTrack->id);
-    }
+void MainWindow::OnChooseFile(IInspectable const&, RoutedEventArgs const&) {
+    if (const auto path = pickAudioFile()) engine_->shareFile(*path);
 }
 
-void MainWindow::OnEverywhere(IInspectable const&, RoutedEventArgs const&) {
-    engine_->session().setSpeakerLayout(asyncmusic::SpeakerLayout::everywhere);
+void MainWindow::OnRecentSelected(IInspectable const&, SelectionChangedEventArgs const&) {
+    if (isUpdatingRecent_ || !engine_) return;
+    const int index = recentList().SelectedIndex();
+    if (index < 0 || index >= static_cast<int>(shownRecent_.size())) return;
+    const std::wstring& path = shownRecent_[static_cast<size_t>(index)];
+    if (engine_->sharedFile() != path) engine_->shareFile(path);
 }
 
-void MainWindow::OnStereoPair(IInspectable const&, RoutedEventArgs const&) {
-    engine_->session().setSpeakerLayout(asyncmusic::SpeakerLayout::stereoPair);
+void MainWindow::OnLayoutChanged(IInspectable const& sender, SelectionChangedEventArgs const&) {
+    if (isUpdatingLayout_ || !engine_) return;
+    const int index = sender.as<RadioButtons>().SelectedIndex();
+    if (index < 0) return;
+    engine_->shares().setLayout(index == 1 ? asyncmusic::SpeakerLayout::stereoPair : asyncmusic::SpeakerLayout::everywhere);
+    dirty_ = true;
 }
 
-void MainWindow::OnLeftDeviceChanged(IInspectable const&, SelectionChangedEventArgs const&) {
-    assignFromPicker(leftDevice(), asyncmusic::SpeakerChannel::left);
+void MainWindow::OnStartSharing(IInspectable const&, RoutedEventArgs const&) {
+    engine_->shares().startSharing();
 }
 
-void MainWindow::OnRightDeviceChanged(IInspectable const&, SelectionChangedEventArgs const&) {
-    assignFromPicker(rightDevice(), asyncmusic::SpeakerChannel::right);
-}
-
-void MainWindow::assignFromPicker(ComboBox const& picker, asyncmusic::SpeakerChannel channel) {
-    if (isUpdatingPickers_ || !engine_) return;
-    const int index = picker.SelectedIndex();
-    if (index < 0 || index >= static_cast<int>(candidates_.size())) return;
-    engine_->session().assign(candidates_[static_cast<size_t>(index)].first, channel);
-}
-
-void MainWindow::OnSwap(IInspectable const&, RoutedEventArgs const&) {
-    engine_->session().swapChannels();
-}
-
-void MainWindow::OnTestChannels(IInspectable const&, RoutedEventArgs const&) {
-    if (engine_->session().snapshot().playback.source == asyncmusic::kPlaybackSourceChannelTest) {
-        engine_->session().stopPlayback();
-    } else {
-        engine_->session().play(asyncmusic::kPlaybackSourceChannelTest);
-    }
+void MainWindow::OnStopSharing(IInspectable const&, RoutedEventArgs const&) {
+    engine_->shares().stopSharing();
 }
 
 /// Asks for an audio file with the system's file dialog.
@@ -360,7 +535,7 @@ std::optional<std::wstring> MainWindow::pickAudioFile() {
         {L"All files", L"*.*"},
     };
     dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
-    dialog->SetTitle(L"Choose Music");
+    dialog->SetTitle(L"Choose Audio File");
     FILEOPENDIALOGOPTIONS options = 0;
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
@@ -376,8 +551,15 @@ std::optional<std::wstring> MainWindow::pickAudioFile() {
 }
 
 void MainWindow::OnOffsetChanged(IInspectable const&, Controls::Primitives::RangeBaseValueChangedEventArgs const& args) {
-    if (isUpdatingOffset_ || !engine_) return;
+    if (isUpdatingSettings_ || !engine_) return;
     engine_->setManualOffset(args.NewValue());
+    dirty_ = true;
+}
+
+void MainWindow::OnAlertBehaviorChanged(IInspectable const&, SelectionChangedEventArgs const&) {
+    if (isUpdatingSettings_ || !engine_) return;
+    const int index = alertBehaviorBox().SelectedIndex();
+    if (index >= 0) engine_->setAlertsEnabled(index == 0);
     dirty_ = true;
 }
 
@@ -387,7 +569,21 @@ void MainWindow::OnRename(IInspectable const&, RoutedEventArgs const&) {
     name.erase(name.find_last_not_of(" \t") + 1);
     engine_->rename(name);
     nameBox().Text(text(name));
+    nameBox().PlaceholderText(text(engine_->session().snapshot().identity.name));
     dirty_ = true;
+}
+
+void MainWindow::OnNameKeyDown(IInspectable const& sender, Input::KeyRoutedEventArgs const& args) {
+    if (args.Key() == Windows::System::VirtualKey::Enter) {
+        OnRename(sender, nullptr);
+        args.Handled(true);
+    }
+}
+
+void MainWindow::OnCloseAlert(IInspectable const&, RoutedEventArgs const&) {
+    alertTimer_.Stop();
+    alertCard().Visibility(Visibility::Collapsed);
+    engine_->shares().dismissAlerts();
 }
 
 void MainWindow::OnClearLog(IInspectable const&, RoutedEventArgs const&) {
@@ -400,6 +596,31 @@ void MainWindow::OnCopyReport(IInspectable const&, RoutedEventArgs const&) {
     Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(package);
 }
 
+// MARK: - Window state
+
+bool MainWindow::isMinimized() {
+    const auto presenter = AppWindow().Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>();
+    return presenter && presenter.State() == Microsoft::UI::Windowing::OverlappedPresenterState::Minimized;
+}
+
+/// Whether the window is where the user looks: in front and not minimized.
+bool MainWindow::isInFront() {
+    HWND handle = nullptr;
+    this->try_as<::IWindowNative>()->get_WindowHandle(&handle);
+    return handle != nullptr && GetForegroundWindow() == handle && !IsIconic(handle);
+}
+
+void MainWindow::restore() {
+    if (auto presenter = AppWindow().Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>();
+        presenter && presenter.State() == Microsoft::UI::Windowing::OverlappedPresenterState::Minimized) {
+        presenter.Restore();
+    }
+    Activate();
+    HWND handle = nullptr;
+    this->try_as<::IWindowNative>()->get_WindowHandle(&handle);
+    if (handle != nullptr) SetForegroundWindow(handle);
+}
+
 // MARK: - Refresh
 
 void MainWindow::tick() {
@@ -407,360 +628,430 @@ void MainWindow::tick() {
     // A glitch in drawing must never take the app, and with it the group's audio, down: an
     // exception escaping this timer would end the process.
     try {
+        const ShareCenter::State shares = engine_->shares().state();
+        // Alerts go out even while minimized (as notifications).
+        refreshAlerts(shares);
+        if (joinWhenHeard_) {
+            const bool heard = std::any_of(shares.nearby.begin(), shares.nearby.end(), [&](const ShareCenter::Share& share) { return share.id == *joinWhenHeard_; });
+            if (heard) {
+                engine_->shares().join(*joinWhenHeard_);
+                joinWhenHeard_.reset();
+            } else if (steadyNanoseconds() > joinWhenHeardDeadline_) {
+                // The share ended before the click: show what is still around instead.
+                joinWhenHeard_.reset();
+                restore();
+            }
+        }
         // Nothing to draw while minimized; the engine plays on, and everything is redrawn on
-        // restore. (A minimized window also reports a caption inset that is not a valid width.)
-        const auto presenter = AppWindow().Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>();
-        if (presenter && presenter.State() == Microsoft::UI::Windowing::OverlappedPresenterState::Minimized) {
+        // restore.
+        if (isMinimized()) {
             dirty_ = true;
             return;
         }
-        // The caption buttons' width depends on the DPI; keep the title bar clear of them.
-        if (auto root = Content().XamlRoot(); root && root.RasterizationScale() > 0) {
-            const double inset = AppWindow().TitleBar().RightInset() / root.RasterizationScale();
-            if (std::isfinite(inset) && inset >= 0 && inset < 1000) {
-                captionButtonsColumn().Width(GridLengthHelper::FromPixels(inset));
-            }
+        const GroupSession::Snapshot session = engine_->session().snapshot();
+        if (dirty_.exchange(false) || shares.revision != drawnShareRevision_) {
+            drawnShareRevision_ = shares.revision;
+            refresh(shares, session);
         }
-        const GroupSession::Snapshot state = engine_->session().snapshot();
-        if (dirty_.exchange(false)) {
-            refresh(state);
-        }
-        refreshLive(state);
+        refreshLive(session);
     } catch (hresult_error const& error) {
         OutputDebugStringW((L"AsyncMusic: drawing failed: " + error.message() + L"\n").c_str());
     }
 }
 
-void MainWindow::refresh(const GroupSession::Snapshot& state) {
-    // Back to the welcome screen when the session leaves its group. (Only on that change: a role
-    // just requested is still off here until the session has applied it.)
-    if (state.role == GroupSession::Role::off && shownRole_ != GroupSession::Role::off && (page_ == Page::join || page_ == Page::host)) {
-        show(Page::welcome);
+void MainWindow::refresh(const ShareCenter::State& shares, const GroupSession::Snapshot& session) {
+    titleBar().Subtitle(text(shares.deviceName));
+
+    // The mode: the one asked for until the share center has applied it.
+    if (pendingMode_ && *pendingMode_ == shares.mode) pendingMode_.reset();
+    const Mode mode = pendingMode_.value_or(shares.mode);
+    const auto selected = mode == Mode::share ? shareItem() : listenItem();
+    if (modeBar().SelectedItem() != selected) {
+        isUpdatingMode_ = true;
+        modeBar().SelectedItem(selected);
+        isUpdatingMode_ = false;
     }
-    shownRole_ = state.role;
-    deviceNameText().Text(text(std::format("This device appears to others as “{}”.", state.identity.name)));
-    refreshHosts(state);
-    refreshSpeaker(state);
-    if (state.role == GroupSession::Role::leader) refreshHost(state);
-    if (page_ == Page::diagnostics) refreshDiagnostics(state);
+
+    const bool main = page_ == Page::main;
+    const bool listening = main && mode == Mode::listen;
+    const bool hasShares = shares.joined.has_value() || !shares.nearbyOthers().empty();
+    listenEmptyPage().Visibility(listening && !hasShares ? Visibility::Visible : Visibility::Collapsed);
+    listenPage().Visibility(listening && hasShares ? Visibility::Visible : Visibility::Collapsed);
+    sharePage().Visibility(main && mode == Mode::share && !shares.isSharing ? Visibility::Visible : Visibility::Collapsed);
+    sharingPage().Visibility(main && mode == Mode::share && shares.isSharing ? Visibility::Visible : Visibility::Collapsed);
+
+    networkInfoBar().IsOpen(main && !shares.discoveryError.empty());
+    networkInfoBar().Message(text(shares.discoveryError));
+
+    if (listening) refreshListen(shares, session);
+    if (main && mode == Mode::share) refreshShare(shares);
+    if (page_ == Page::settings) offsetValue().Text(text(std::format("{:+.1f} ms", engine_->manualOffset())));
+    if (page_ == Page::diagnostics) refreshDiagnostics(shares, session);
 }
 
-void MainWindow::refreshHosts(const GroupSession::Snapshot& state) {
-    const bool connected = state.connectedLeader.has_value();
-    hostListPanel().Visibility(connected ? Visibility::Collapsed : Visibility::Visible);
-    speakerPanel().Visibility(connected ? Visibility::Visible : Visibility::Collapsed);
-    leaveButton().Content(box_value(connected ? L"Leave" : L"Cancel"));
-    if (connected) return;
+void MainWindow::refreshListen(const ShareCenter::State& shares, const GroupSession::Snapshot&) {
+    listenEmptyText().Text(engine_->alertsEnabled()
+            ? L"When a Mac, PC or phone on this network starts sharing audio, it appears here and you’ll get an alert asking whether to join."
+            : L"When a Mac, PC or phone on this network starts sharing audio, it appears here.");
 
-    const auto leaders = engine_->browser().leaders();
-    const std::string error = engine_->browser().error();
-    searchingPanel().Visibility(leaders.empty() ? Visibility::Visible : Visibility::Collapsed);
-    searchingText().Text(error.empty() ? hstring(L"Looking for hosts…") : text(error));
-
-    std::vector<std::wstring> instances;
-    for (const auto& leader : leaders) instances.push_back(leader.instance);
-    if (instances == shownLeaders_) return;
-    shownLeaders_ = instances;
-    hostList().Children().Clear();
-    for (const auto& leader : leaders) {
-        Button row;
-        row.Style(Application::Current().Resources().Lookup(box_value(L"CardButtonStyle")).as<Style>());
-        Grid content;
-        content.ColumnSpacing(14);
-        for (auto width : {GridLengthHelper::Auto(), GridLengthHelper::FromValueAndType(1, GridUnitType::Star), GridLengthHelper::Auto()}) {
-            ColumnDefinition column;
-            column.Width(width);
-            content.ColumnDefinitions().Append(column);
+    nowPlayingCard().Visibility(shares.joined ? Visibility::Visible : Visibility::Collapsed);
+    if (const auto& joined = shares.joined) {
+        joinedName().Text(text(joined->info.name));
+        joinedSummary().Text(text(joined->summary()));
+        nowPlayingIcon().Opacity(shares.isPlaying ? 1.0 : 0.6);
+        // A badge only while this PC plays one side.
+        const bool oneSide = shares.channel != asyncmusic::SpeakerChannel::full;
+        channelBadge().Visibility(oneSide ? Visibility::Visible : Visibility::Collapsed);
+        channelBadgeText().Text(shares.channel == asyncmusic::SpeakerChannel::left ? L"L" : L"R");
+        ToolTipService::SetToolTip(channelBadge(), box_value(text(channelTitle(shares.channel))));
+        // A stereo pair lets this PC pick its side; neither is selected while waiting for the pair.
+        const bool stereo = shares.joinedLayout == asyncmusic::SpeakerLayout::stereoPair;
+        playsAsPanel().Visibility(stereo ? Visibility::Collapsed : Visibility::Visible);
+        channelPanel().Visibility(stereo ? Visibility::Visible : Visibility::Collapsed);
+        stereoFootnote().Visibility(stereo ? Visibility::Visible : Visibility::Collapsed);
+        const int side = shares.channel == asyncmusic::SpeakerChannel::left ? 0 : shares.channel == asyncmusic::SpeakerChannel::right ? 1 : -1;
+        if (channelPicker().SelectedIndex() != side) {
+            isUpdatingChannel_ = true;
+            channelPicker().SelectedIndex(side);
+            isUpdatingChannel_ = false;
         }
-        Border tile;
-        tile.Style(Application::Current().Resources().Lookup(box_value(L"IconTileStyle")).as<Style>());
-        FontIcon icon;
-        icon.Glyph(L"");
-        icon.FontSize(20);
-        icon.Foreground(themeBrush(L"AccentTextFillColorPrimaryBrush"));
-        tile.Child(icon);
-        StackPanel labels;
-        labels.Spacing(2);
-        labels.VerticalAlignment(VerticalAlignment::Center);
-        TextBlock name;
-        name.Text(text(leader.name));
-        name.Style(Application::Current().Resources().Lookup(box_value(L"BodyStrongTextBlockStyle")).as<Style>());
-        TextBlock hint;
-        hint.Text(L"Click to join");
-        hint.Style(Application::Current().Resources().Lookup(box_value(L"SecondaryCaptionStyle")).as<Style>());
-        labels.Children().Append(name);
-        labels.Children().Append(hint);
-        Grid::SetColumn(labels, 1);
-        FontIcon chevron;
-        chevron.Glyph(L"");
-        chevron.FontSize(12);
-        chevron.Foreground(themeBrush(L"TextFillColorTertiaryBrush"));
-        Grid::SetColumn(chevron, 2);
-        content.Children().Append(tile);
-        content.Children().Append(labels);
-        content.Children().Append(chevron);
-        row.Content(content);
-        Automation::AutomationProperties::SetName(row, text(leader.name));
-        row.Click([this, leader](auto&&, auto&&) {
-            engine_->follow(leader);
-            dirty_ = true;
+        hstring sync = L"Connecting…";
+        Tone tone = Tone::pending;
+        switch (shares.syncStatus) {
+        case ShareCenter::SyncStatus::syncing:
+            sync = L"In sync";
+            tone = Tone::good;
+            break;
+        case ShareCenter::SyncStatus::reconnecting: sync = L"Reconnecting…"; break;
+        case ShareCenter::SyncStatus::failed:
+            sync = L"Connection failed";
+            tone = Tone::bad;
+            break;
+        case ShareCenter::SyncStatus::connecting: break;
+        }
+        syncText().Text(sync);
+        syncDot().Fill(toneBrush(tone));
+        const double volume = std::round(engine_->volume() * 100);
+        if (std::abs(volumeSlider().Value() - volume) >= 1) {
+            isUpdatingVolume_ = true;
+            volumeSlider().Value(volume);
+            isUpdatingVolume_ = false;
+        }
+        const auto output = engine_->output().status();
+        outputInfoBar().IsOpen(!output.error.empty());
+        outputInfoBar().Message(text(output.error));
+    }
+    refreshNearby(shares);
+}
+
+/// The shares nearby other than the one joined, as cards with a Join button; rebuilt only when
+/// something about them changed.
+void MainWindow::refreshNearby(const ShareCenter::State& shares) {
+    const auto others = shares.nearbyOthers();
+    nearbySection().Visibility(others.empty() ? Visibility::Collapsed : Visibility::Visible);
+    nearbyTitle().Text(shares.joined ? L"Also Sharing Nearby" : L"Sharing Nearby");
+    std::string signature;
+    for (const auto& share : others) {
+        signature += std::format("{}|{}|{}|{};", share.id, share.info.name, share.summary(), static_cast<int>(share.info.deviceKind));
+    }
+    if (signature == shownNearby_) return;
+    shownNearby_ = signature;
+
+    auto cards = single_threaded_observable_vector<IInspectable>();
+    for (const auto& share : others) {
+        Border card;
+        card.Style(resourceStyle(L"CardBorderStyle"));
+        StackPanel content;
+        content.Spacing(12);
+        content.Children().Append(deviceTile(share.info.deviceKind, 44));
+        content.Children().Append(shareLabels(share.info.name, share.summary(), true));
+        Button join;
+        join.Content(box_value(L"Join"));
+        join.Style(resourceStyle(L"AccentButtonStyle"));
+        join.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetName(join, text("Join " + share.info.name));
+        const uint64_t id = share.id;
+        join.Click([this, id](auto&&, auto&&) {
+            if (engine_) engine_->shares().join(id);
         });
-        hostList().Children().Append(row);
+        content.Children().Append(join);
+        card.Child(content);
+        cards.Append(card);
     }
+    nearbyRepeater().ItemsSource(cards);
 }
 
-void MainWindow::refreshSpeaker(const GroupSession::Snapshot& state) {
-    if (!state.connectedLeader) return;
-    const std::string& host = *state.connectedLeader;
-    const bool isPlaying = state.playback.isPlaying();
-
-    switch (state.channel) {
-    case asyncmusic::SpeakerChannel::left:
-        badgeCircle().Fill(colorBrush(0x00, 0x78, 0xD4));
-        badgeText().Text(L"L");
-        badgeText().Foreground(colorBrush(0xFF, 0xFF, 0xFF));
-        speakerTitle().Text(L"Left Speaker");
-        break;
-    case asyncmusic::SpeakerChannel::right:
-        badgeCircle().Fill(colorBrush(0xF7, 0x63, 0x0C));
-        badgeText().Text(L"R");
-        badgeText().Foreground(colorBrush(0xFF, 0xFF, 0xFF));
-        speakerTitle().Text(L"Right Speaker");
-        break;
-    case asyncmusic::SpeakerChannel::full:
-        badgeCircle().Fill(themeBrush(L"SubtleFillColorSecondaryBrush"));
-        badgeText().Text(L"LR");
-        badgeText().Foreground(themeBrush(L"TextFillColorSecondaryBrush"));
-        speakerTitle().Text(L"Speaker");
-        break;
+void MainWindow::refreshShare(const ShareCenter::State& shares) {
+    refreshLayoutPickers(shares.layout);
+    if (shares.isSharing) {
+        sharingSource().Text(text(shares.source ? shares.source->name : "Audio"));
+        sharingDetail().Text(text(shares.shareProblem.empty() ? "Seen as “" + shares.deviceName + "”" : shares.shareProblem));
+        listenersTitle().Text(shares.listeners.empty() ? hstring(L"Listening") : text(std::format("Listening · {}", shares.listeners.size())));
+        refreshListeners(shares);
+        return;
     }
-    badgeText().FontSize(state.channel == asyncmusic::SpeakerChannel::full ? 38 : 50);
-    playingBadge().Visibility(isPlaying ? Visibility::Visible : Visibility::Collapsed);
 
-    std::string explanation;
-    if (state.channel != asyncmusic::SpeakerChannel::full) {
-        explanation = std::format("This device plays the {} channel of a stereo pair with {}.", state.channel == asyncmusic::SpeakerChannel::left ? "left" : "right", host);
-    } else if (state.remoteLayout == asyncmusic::SpeakerLayout::stereoPair) {
-        explanation = "Plays the full mix until both sides of the stereo pair are connected.";
-    } else {
-        explanation = std::format("This device plays the full mix in sync with {}.", host);
-    }
-    speakerExplanation().Text(text(explanation));
-    hostValue().Text(text(host));
-
-    using State = asyncmusic::ClockSyncFollower::State;
-    hstring sync = L"Connecting…";
-    Tone syncTone = Tone::pending;
-    if (state.followerState == State::syncing) {
-        sync = state.clockMap ? L"In sync" : L"Syncing…";
-        syncTone = state.clockMap ? Tone::good : Tone::pending;
-    } else if (state.followerState == State::reconnecting) {
-        sync = L"Reconnecting…";
-    } else if (state.followerState == State::failed) {
-        sync = L"Connection failed";
-        syncTone = Tone::bad;
-    }
-    syncValue().Text(sync);
-    syncDot().Fill(toneBrush(syncTone));
-
-    playbackValue().Text(!isPlaying ? L"Waiting for the host" : (state.isWaitingForAudio ? L"Receiving audio…" : L"Playing"));
-    playbackDot().Fill(toneBrush(isPlaying ? (state.isWaitingForAudio ? Tone::pending : Tone::good) : Tone::neutral));
-
-    const auto output = engine_->output().status();
-    outputInfoBar().IsOpen(!output.error.empty());
-    outputInfoBar().Message(text(output.error));
-}
-
-void MainWindow::refreshHost(const GroupSession::Snapshot& state) {
-    const bool isPlaying = state.playback.isPlaying();
-    const bool isLoading = engine_->isLoadingTrack();
-
-    // Now playing.
-    std::string title = state.selectedTrack ? state.selectedTrack->name : "No Music Chosen";
-    if (isPlaying) {
-        title = state.playback.source == asyncmusic::kPlaybackSourceMetronome ? "Metronome"
-            : state.playback.source == asyncmusic::kPlaybackSourceChannelTest ? "Left & Right Test"
-            : state.selectedTrack && state.selectedTrack->id == state.playback.source ? state.selectedTrack->name
-            : "Music";
-    }
-    trackTitle().Text(text(title));
-    std::string subtitle;
-    if (isLoading) {
+    refreshRecentFiles();
+    const bool loading = engine_->isLoadingTrack();
+    const std::string error = engine_->loadError();
+    sourceDetail().Visibility(shares.source ? Visibility::Visible : Visibility::Collapsed);
+    sourceEmpty().Visibility(shares.source ? Visibility::Collapsed : Visibility::Visible);
+    if (!shares.source) return;
+    sourceName().Text(text(shares.source->name));
+    std::string subtitle = "Audio file";
+    if (loading) {
         subtitle = "Loading…";
-    } else if (state.isPreparingPlayback) {
-        subtitle = "Getting speakers ready…";
-    } else if (isPlaying) {
-        const auto active = std::count_if(state.members.begin(), state.members.end(), [](const auto& member) { return member.isActive; });
-        subtitle = active == 0 ? "Playing on this device" : std::format("Playing on {} devices", active + 1);
-    } else {
-        subtitle = state.selectedTrack ? "Ready to play" : "Choose a song to start.";
+    } else if (!error.empty()) {
+        subtitle = error;
+    } else if (const auto track = engine_->session().snapshot().selectedTrack; track && track->duration > 0) {
+        subtitle = "Audio file · " + minutesAndSeconds(track->duration);
     }
-    trackSubtitle().Text(text(subtitle));
-    loadingRing().IsActive(isLoading);
-    artworkIcon().Visibility(isLoading ? Visibility::Collapsed : Visibility::Visible);
-    artworkIcon().Glyph(isPlaying ? L"\uE995" : L"\uEC4F");
-    chooseMusicButton().IsEnabled(!isLoading);
-    const bool canStop = isPlaying || state.isPreparingPlayback;
-    playIcon().Glyph(canStop ? L"\uE71A" : L"\uE768");
-    Automation::AutomationProperties::SetName(playButton(), canStop ? L"Stop" : L"Play");
-    playButton().IsEnabled(canStop || state.selectedTrack.has_value());
+    sourceSubtitle().Text(text(subtitle));
+    sourceSubtitle().Foreground(error.empty() || loading ? themeBrush(L"TextFillColorSecondaryBrush") : themeBrush(L"SystemFillColorCriticalBrush"));
+    sourceLoading().IsActive(loading);
+    sourceIcon().Visibility(loading ? Visibility::Collapsed : Visibility::Visible);
+    startSharingButton().IsEnabled(error.empty() || loading);
+}
 
-    std::string problem = engine_->loadError();
-    if (problem.empty()) problem = engine_->advertisingError();
-    hostInfoBar().IsOpen(!problem.empty());
-    hostInfoBar().Message(text(problem));
-
-    // Sound.
-    const bool stereo = state.speakers.layout == asyncmusic::SpeakerLayout::stereoPair;
-    everywhereCheck().Visibility(stereo ? Visibility::Collapsed : Visibility::Visible);
-    stereoCheck().Visibility(stereo ? Visibility::Visible : Visibility::Collapsed);
-    stereoCard().Visibility(stereo ? Visibility::Visible : Visibility::Collapsed);
-
-    // Stereo pair.
-    refreshDevicePickers(state);
-    const auto slot = [&](asyncmusic::SpeakerChannel channel, Shapes::Ellipse const& badge, TextBlock const& caption) {
-        const auto device = state.speakers.assignments.find(channel);
-        const bool present = device != state.speakers.assignments.end() && state.isDevicePresent(device->second);
-        badge.Fill(channelBrush(channel));
-        badge.Opacity(present ? 1.0 : 0.4);
-        caption.Text(device == state.speakers.assignments.end() ? hstring(L" ")
-            : device->second == state.identity.id ? hstring(L"This device")
-            : present ? hstring(L"Connected") : hstring(L"Not connected"));
-    };
-    slot(asyncmusic::SpeakerChannel::left, leftBadge(), leftCaption());
-    slot(asyncmusic::SpeakerChannel::right, rightBadge(), rightCaption());
-    if (state.isLayoutComplete) {
-        stereoStatusIcon().Glyph(L"\uE930");
-        stereoStatusIcon().Foreground(toneBrush(Tone::good));
-        stereoStatus().Text(L"Stereo is on. For the best effect, sit midway between the two devices.");
-    } else {
-        stereoStatusIcon().Glyph(L"\uE946");
-        stereoStatusIcon().Foreground(themeBrush(L"TextFillColorSecondaryBrush"));
-        std::string waiting = "Choose a device for each side. Meanwhile every device plays the full mix.";
-        if (state.members.empty()) {
-            waiting = "Open AsyncMusic on a second device on this network and choose Join as Speaker. Until then, this device plays the full mix.";
-        } else {
-            for (const auto& [channel, device] : state.speakers.assignments) {
-                if (!state.isDevicePresent(device)) {
-                    waiting = "Waiting for " + state.nameOfDevice(device).value_or("the other device") + ". Meanwhile every device plays the full mix.";
-                    break;
-                }
-            }
+/// The recent files in the sidebar, with the one chosen selected.
+void MainWindow::refreshRecentFiles() {
+    const std::vector<std::wstring> files = asyncmusic::windows::settings::recentFiles();
+    isUpdatingRecent_ = true;
+    if (files != shownRecent_) {
+        shownRecent_ = files;
+        recentList().Items().Clear();
+        for (const std::wstring& path : files) {
+            const size_t slash = path.find_last_of(L"\\/");
+            std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
+            const std::wstring folder = slash == std::wstring::npos ? L"" : path.substr(0, slash);
+            const size_t dot = name.find_last_of(L'.');
+            if (dot != std::wstring::npos && dot > 0) name.erase(dot);
+            Grid row = columns({GridLengthHelper::Auto(), GridLengthHelper::FromValueAndType(1, GridUnitType::Star)}, 12);
+            row.Padding(ThicknessHelper::FromLengths(0, 6, 0, 6));
+            FontIcon icon;
+            icon.Glyph(L"");
+            icon.FontSize(16);
+            icon.Foreground(themeBrush(L"TextFillColorSecondaryBrush"));
+            StackPanel labels;
+            labels.Spacing(1);
+            TextBlock title;
+            title.Text(hstring(name));
+            title.TextTrimming(TextTrimming::CharacterEllipsis);
+            TextBlock caption;
+            caption.Text(hstring(folder));
+            caption.Style(resourceStyle(L"SecondaryCaptionStyle"));
+            caption.TextWrapping(TextWrapping::NoWrap);
+            caption.TextTrimming(TextTrimming::CharacterEllipsis);
+            labels.Children().Append(title);
+            labels.Children().Append(caption);
+            Grid::SetColumn(labels, 1);
+            row.Children().Append(icon);
+            row.Children().Append(labels);
+            ListViewItem item;
+            item.Content(row);
+            ToolTipService::SetToolTip(item, box_value(hstring(path)));
+            Automation::AutomationProperties::SetName(item, hstring(name));
+            recentList().Items().Append(item);
         }
-        stereoStatus().Text(text(waiting));
     }
-    const bool testing = state.playback.source == asyncmusic::kPlaybackSourceChannelTest;
-    testIcon().Glyph(testing ? L"\uE71A" : L"\uE7F5");
-    testText().Text(testing ? L"Stop Test" : L"Test Left & Right");
+    noRecentText().Visibility(files.empty() ? Visibility::Visible : Visibility::Collapsed);
+    int selected = -1;
+    if (const auto file = engine_->sharedFile()) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (_wcsicmp(files[i].c_str(), file->c_str()) == 0) selected = static_cast<int>(i);
+        }
+    }
+    if (recentList().SelectedIndex() != selected) recentList().SelectedIndex(selected);
+    isUpdatingRecent_ = false;
+}
 
-    // Devices, rebuilt only when something about them changed.
-    std::string devices = std::to_string(static_cast<int>(state.channel)) + state.identity.name;
-    for (const auto& member : state.members) {
-        const auto channel = state.activeChannels.find(member.id);
-        devices += std::format("|{}{}{}", member.name, member.isActive ? 1 : 0, channel == state.activeChannels.end() ? 0 : static_cast<int>(channel->second));
+void MainWindow::refreshLayoutPickers(asyncmusic::SpeakerLayout layout) {
+    const int index = layout == asyncmusic::SpeakerLayout::stereoPair ? 1 : 0;
+    isUpdatingLayout_ = true;
+    for (const RadioButtons& picker : {setupLayout(), sharingLayout()}) {
+        if (picker.SelectedIndex() != index) picker.SelectedIndex(index);
     }
-    if (devices == shownDevices_) return;
-    shownDevices_ = devices;
-    deviceList().Children().Clear();
-    const auto addDevice = [&](const std::string& name, const std::string& detail, const wchar_t* glyph, bool isActive, asyncmusic::SpeakerChannel channel) {
-        if (deviceList().Children().Size() > 0) {
+    isUpdatingLayout_ = false;
+}
+
+/// Who listens, with the channel each plays when the layout splits them; rebuilt only when that
+/// changed.
+void MainWindow::refreshListeners(const ShareCenter::State& shares) {
+    std::string signature;
+    for (const auto& listener : shares.listeners) {
+        signature += std::format("{}|{}|{};", listener.id, listener.name, listener.channel ? static_cast<int>(*listener.channel) : -1);
+    }
+    if (signature == shownListeners_ && listenersCard().Children().Size() > 0) return;
+    shownListeners_ = signature;
+    listenersCard().Children().Clear();
+    if (shares.listeners.empty()) {
+        TextBlock none;
+        none.Text(L"No one has joined yet.");
+        none.Style(resourceStyle(L"SecondaryBodyStyle"));
+        none.Margin(ThicknessHelper::FromLengths(16, 14, 16, 14));
+        listenersCard().Children().Append(none);
+        return;
+    }
+    for (const auto& listener : shares.listeners) {
+        if (listenersCard().Children().Size() > 0) {
             Shapes::Rectangle divider;
             divider.Style(resourceStyle(L"DividerStyle"));
-            deviceList().Children().Append(divider);
+            divider.Margin(ThicknessHelper::FromLengths(48, 0, 0, 0));
+            listenersCard().Children().Append(divider);
         }
-        Grid row;
-        row.ColumnSpacing(12);
-        for (auto width : {GridLengthHelper::FromPixels(28), GridLengthHelper::FromValueAndType(1, GridUnitType::Star), GridLengthHelper::Auto()}) {
-            ColumnDefinition column;
-            column.Width(width);
-            row.ColumnDefinitions().Append(column);
-        }
+        Grid row = columns({GridLengthHelper::FromPixels(20), GridLengthHelper::FromValueAndType(1, GridUnitType::Star), GridLengthHelper::Auto()}, 12);
+        row.Padding(ThicknessHelper::FromLengths(16, 12, 16, 12));
         FontIcon icon;
-        icon.Glyph(glyph);
-        icon.FontSize(18);
+        icon.Glyph(L"");
+        icon.FontSize(16);
         icon.Foreground(themeBrush(L"TextFillColorSecondaryBrush"));
-        StackPanel labels;
-        labels.Spacing(2);
-        Grid::SetColumn(labels, 1);
-        TextBlock title;
-        title.Text(text(name));
-        title.TextTrimming(TextTrimming::CharacterEllipsis);
-        StackPanel status;
-        status.Orientation(Orientation::Horizontal);
-        status.Spacing(6);
-        Shapes::Ellipse dot;
-        dot.Width(8);
-        dot.Height(8);
-        dot.VerticalAlignment(VerticalAlignment::Center);
-        dot.Fill(toneBrush(isActive ? Tone::good : Tone::pending));
-        TextBlock caption;
-        caption.Text(text(detail));
-        caption.Style(resourceStyle(L"SecondaryCaptionStyle"));
-        status.Children().Append(dot);
-        status.Children().Append(caption);
-        labels.Children().Append(title);
-        labels.Children().Append(status);
-        Grid badge;
-        Grid::SetColumn(badge, 2);
-        Shapes::Ellipse circle;
-        circle.Width(30);
-        circle.Height(30);
-        circle.Fill(channelBrush(channel));
-        circle.Opacity(isActive ? 1.0 : 0.4);
-        TextBlock letters;
-        letters.Text(channel == asyncmusic::SpeakerChannel::left ? L"L" : channel == asyncmusic::SpeakerChannel::right ? L"R" : L"LR");
-        letters.FontSize(channel == asyncmusic::SpeakerChannel::full ? 10 : 13);
-        letters.FontWeight(Microsoft::UI::Text::FontWeights::Bold());
-        letters.Foreground(channel == asyncmusic::SpeakerChannel::full ? themeBrush(L"TextFillColorSecondaryBrush") : colorBrush(0xFF, 0xFF, 0xFF));
-        letters.HorizontalAlignment(HorizontalAlignment::Center);
-        letters.VerticalAlignment(VerticalAlignment::Center);
-        badge.Children().Append(circle);
-        badge.Children().Append(letters);
+        TextBlock name;
+        name.Text(text(listener.name));
+        name.TextTrimming(TextTrimming::CharacterEllipsis);
+        Grid::SetColumn(name, 1);
         row.Children().Append(icon);
+        row.Children().Append(name);
+        if (listener.channel) {
+            TextBlock channel;
+            channel.Text(text(channelTitle(*listener.channel)));
+            channel.Foreground(themeBrush(L"TextFillColorSecondaryBrush"));
+            Grid::SetColumn(channel, 2);
+            row.Children().Append(channel);
+        }
+        listenersCard().Children().Append(row);
+    }
+}
+
+// MARK: - Alerts
+
+/// Shows new shares nearby: in the window while it is in front, as notifications otherwise.
+/// Both close when the share center drops the alerts (answered, dismissed, timed out, or the
+/// list opened).
+void MainWindow::refreshAlerts(const ShareCenter::State& shares) {
+    std::vector<uint64_t> ids;
+    for (const auto& alert : shares.alerts) ids.push_back(alert.id);
+    if (ids == shownAlerts_) return;
+    const bool added = std::any_of(ids.begin(), ids.end(), [&](uint64_t id) { return std::find(shownAlerts_.begin(), shownAlerts_.end(), id) == shownAlerts_.end(); });
+    shownAlerts_ = ids;
+    removeNotifications(std::set<uint64_t>(ids.begin(), ids.end()));
+    if (ids.empty()) {
+        alertTimer_.Stop();
+        alertCard().Visibility(Visibility::Collapsed);
+        return;
+    }
+    const bool cardShown = alertCard().Visibility() == Visibility::Visible;
+    if (added) {
+        if (isInFront() || !notificationsAvailable_) {
+            showAlertCard(shares.alerts);
+            if (!isInFront()) {
+                HWND handle = nullptr;
+                this->try_as<::IWindowNative>()->get_WindowHandle(&handle);
+                FLASHWINFO flash{sizeof(flash), handle, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0};
+                FlashWindowEx(&flash);
+            }
+        } else {
+            std::vector<ShareCenter::Share> fresh;
+            for (const auto& alert : shares.alerts) {
+                if (notifiedShares_.count(alert.id) == 0) fresh.push_back(alert);
+            }
+            showNotifications(fresh);
+            if (cardShown) showAlertCard(shares.alerts);
+        }
+        alertTimer_.Stop();
+        alertTimer_.Start();
+    } else if (cardShown) {
+        showAlertCard(shares.alerts);
+    }
+}
+
+void MainWindow::showAlertCard(const std::vector<ShareCenter::Share>& alerts) {
+    constexpr size_t kMaximumRows = 4;
+    alertTitle().Text(alerts.size() == 1 ? hstring(L"Sharing Nearby") : text(std::format("{} Shares Nearby", alerts.size())));
+    alertRows().Children().Clear();
+    for (size_t i = 0; i < alerts.size() && i < kMaximumRows; ++i) {
+        const auto& share = alerts[i];
+        Grid row = columns({GridLengthHelper::Auto(), GridLengthHelper::FromValueAndType(1, GridUnitType::Star), GridLengthHelper::Auto()}, 12);
+        Border tile = deviceTile(share.info.deviceKind, 44);
+        StackPanel labels = shareLabels(share.info.name, "Sharing " + share.summary(), false);
+        Grid::SetColumn(labels, 1);
+        Button join;
+        join.Content(box_value(L"Join"));
+        join.Style(resourceStyle(L"AccentButtonStyle"));
+        join.MinWidth(72);
+        join.VerticalAlignment(VerticalAlignment::Center);
+        Automation::AutomationProperties::SetName(join, text("Join " + share.info.name));
+        Grid::SetColumn(join, 2);
+        const uint64_t id = share.id;
+        join.Click([this, id](auto&&, auto&&) {
+            alertTimer_.Stop();
+            alertCard().Visibility(Visibility::Collapsed);
+            if (engine_) engine_->shares().join(id);
+        });
+        row.Children().Append(tile);
         row.Children().Append(labels);
-        row.Children().Append(badge);
-        deviceList().Children().Append(row);
-    };
-    addDevice(state.identity.name, "This device · Host", L"\uE7F8", true, state.channel);
-    for (const auto& member : state.members) {
-        const auto channel = state.activeChannels.find(member.id);
-        addDevice(member.name, member.isActive ? "Connected" : "Not responding", L"\uE7F5", member.isActive,
-            channel == state.activeChannels.end() ? asyncmusic::SpeakerChannel::full : channel->second);
+        row.Children().Append(join);
+        alertRows().Children().Append(row);
     }
-    if (state.members.empty()) {
-        TextBlock hint;
-        hint.Text(L"No other devices yet. Open AsyncMusic on another device on this network and choose Join as Speaker.");
-        hint.Style(resourceStyle(L"SecondaryCaptionStyle"));
-        deviceList().Children().Append(hint);
+    if (alerts.size() > kMaximumRows) {
+        TextBlock more;
+        more.Text(text(std::format("{} more in AsyncMusic", alerts.size() - kMaximumRows)));
+        more.Style(resourceStyle(L"SecondaryCaptionStyle"));
+        alertRows().Children().Append(more);
+    }
+    alertCard().Visibility(Visibility::Visible);
+}
+
+void MainWindow::showNotifications(const std::vector<ShareCenter::Share>& alerts) {
+    for (const auto& share : alerts) {
+        try {
+            const hstring id = to_hstring(share.id);
+            AppNotification notification = AppNotificationBuilder()
+                                               .AddArgument(L"action", L"open")
+                                               .AddText(text(share.info.name))
+                                               .AddText(text("Sharing " + share.summary()))
+                                               .AddButton(AppNotificationButton(L"Join").AddArgument(L"action", L"join").AddArgument(L"share", id))
+                                               .SetTag(id)
+                                               .SetGroup(kNotificationGroup)
+                                               .BuildNotification();
+            // Gone from Notification Center too once it no longer applies, even if this app
+            // can't take it back.
+            notification.Expiration(winrt::clock::now() + kAlertDuration + 5s);
+            AppNotificationManager::Default().Show(notification);
+            notifiedShares_.insert(share.id);
+        } catch (hresult_error const& error) {
+            OutputDebugStringW((L"AsyncMusic: notification failed: " + error.message() + L"\n").c_str());
+        }
     }
 }
 
-/// Offers this device and every member for each side, selecting the assigned one.
-void MainWindow::refreshDevicePickers(const GroupSession::Snapshot& state) {
-    std::vector<std::pair<uint64_t, std::string>> candidates{{state.identity.id, state.identity.name}};
-    for (const auto& member : state.members) candidates.emplace_back(member.id, member.name);
-    isUpdatingPickers_ = true;
-    for (auto [picker, channel] : {std::pair{leftDevice(), asyncmusic::SpeakerChannel::left}, std::pair{rightDevice(), asyncmusic::SpeakerChannel::right}}) {
-        if (candidates != candidates_) {
-            picker.Items().Clear();
-            for (const auto& [id, name] : candidates) picker.Items().Append(box_value(text(name)));
+/// Takes back the notifications of shares no longer waiting for an answer.
+void MainWindow::removeNotifications(const std::set<uint64_t>& keep) {
+    for (auto it = notifiedShares_.begin(); it != notifiedShares_.end();) {
+        if (keep.count(*it) != 0) {
+            ++it;
+            continue;
         }
-        int selected = -1;
-        const auto device = state.speakers.assignments.find(channel);
-        for (size_t i = 0; device != state.speakers.assignments.end() && i < candidates.size(); ++i) {
-            if (candidates[i].first == device->second) selected = static_cast<int>(i);
+        try {
+            AppNotificationManager::Default().RemoveByTagAndGroupAsync(to_hstring(*it), kNotificationGroup);
+        } catch (hresult_error const&) {
         }
-        if (picker.SelectedIndex() != selected) picker.SelectedIndex(selected);
+        it = notifiedShares_.erase(it);
     }
-    candidates_ = candidates;
-    isUpdatingPickers_ = false;
 }
 
-void MainWindow::refreshDiagnostics(const GroupSession::Snapshot& state) {
+// MARK: - Diagnostics
+
+void MainWindow::refreshDiagnostics(const ShareCenter::State& shares, const GroupSession::Snapshot& state) {
     rows_.role.Text(text(roleTitle(state.role)));
     rows_.device.Text(text(state.identity.name));
     rows_.deviceID.Text(text(std::format("{:016x}", state.identity.id)));
     rows_.status.Text(text(state.status));
+    rows_.mode.Text(shares.mode == Mode::listen ? L"Listen" : L"Share");
+    rows_.discovery.Text(text(!shares.discoveryError.empty() ? shares.discoveryError
+            : shares.mode == Mode::listen ? std::format("Listening on UDP {}", asyncmusic::kShareDiscoveryPort)
+            : shares.isSharing            ? "Announcing"
+                                          : "Off"));
+    rows_.nearby.Text(text(std::to_string(shares.nearby.size())));
 
     const bool leading = state.role == GroupSession::Role::leader;
     leaderSection().Visibility(leading ? Visibility::Visible : Visibility::Collapsed);
@@ -771,14 +1062,12 @@ void MainWindow::refreshDiagnostics(const GroupSession::Snapshot& state) {
     }
     rows_.members.Text(text(members.empty() ? "–" : members));
     rows_.clockPort.Text(state.leaderPort != 0 ? text(std::to_string(state.leaderPort)) : hstring(L"–"));
-    const std::string advertisingError = engine_->advertisingError();
-    rows_.advertising.Text(text(!advertisingError.empty() ? advertisingError : state.leaderPort != 0 ? "As “" + state.identity.name + "”" : "–"));
+    rows_.announcing.Text(text(shares.isSharing && state.leaderPort != 0 ? "As “" + state.identity.name + "”" : "–"));
 
     const bool following = state.role == GroupSession::Role::follower;
     estimateSection().Visibility(following ? Visibility::Visible : Visibility::Collapsed);
     chartsSection().Visibility(following && !state.rounds.empty() ? Visibility::Visible : Visibility::Collapsed);
-    rows_.connectedTo.Text(text(state.connectedLeader.value_or("–")));
-    rows_.discovered.Text(text(std::to_string(engine_->browser().leaders().size())));
+    rows_.connectedTo.Text(text(state.connectedLeader.value_or("–") + (shares.joined ? " (" + shares.joined->address.toString() + ")" : "")));
     if (const auto& round = state.latestRound) {
         rows_.offset.Text(round->map ? text(std::format("{:.3f} ms", static_cast<double>(round->map->offsetAtLocal(round->localTime)) / 1e6)) : hstring(L"–"));
         rows_.skew.Text(round->map ? text(std::format("{:+.2f} ppm", round->map->skewPPM())) : hstring(L"–"));
@@ -792,7 +1081,6 @@ void MainWindow::refreshDiagnostics(const GroupSession::Snapshot& state) {
     }
 
     playbackSection().Visibility(state.role != GroupSession::Role::off ? Visibility::Visible : Visibility::Collapsed);
-    outputSection().Visibility(state.role != GroupSession::Role::off ? Visibility::Visible : Visibility::Collapsed);
     rows_.layout.Text(text(layoutTitle(leading ? state.speakers.layout : state.remoteLayout)));
     rows_.channel.Text(text(channelTitle(state.channel)));
     rows_.now.Text(text(state.playback.isPlaying() ? engine_->session().describe(state.playback.source) + (state.isWaitingForAudio ? " (waiting for audio)" : "") : "Stopped"));
@@ -804,7 +1092,7 @@ void MainWindow::refreshDiagnostics(const GroupSession::Snapshot& state) {
     rows_.buffer.Text(output.bufferDuration > 0 ? text(std::format("{:.1f} ms", output.bufferDuration * 1e3)) : hstring(L"–"));
     rows_.streamLatency.Text(text(std::format("{:.1f} ms", output.streamLatency * 1e3)));
     rows_.timestampJitter.Text(text(std::format("{:.0f} µs", output.timestampJitter)));
-    offsetValue().Text(text(std::format("{:+.1f} ms", engine_->manualOffset())));
+    rows_.volume.Text(text(std::format("{:.0f}% · extra delay {:+.1f} ms", engine_->volume() * 100, engine_->manualOffset())));
 
     // The log, newest first.
     std::string log;
@@ -822,21 +1110,6 @@ void MainWindow::refreshDiagnostics(const GroupSession::Snapshot& state) {
 
 /// Values that change continuously: render statistics and the leader's clock.
 void MainWindow::refreshLive(const GroupSession::Snapshot& state) {
-    if (page_ == Page::host) {
-        // How far the playing file has got.
-        const bool showsProgress = state.playback.isPlaying() && state.selectedTrack && state.selectedTrack->id == state.playback.source;
-        progressPanel().Visibility(showsProgress ? Visibility::Visible : Visibility::Collapsed);
-        if (showsProgress) {
-            const double duration = std::max(state.selectedTrack->duration, 1.0);
-            const asyncmusic::RenderStats stats = engine_->session().renderer().latestStats();
-            const double elapsed = stats.isPlaying ? std::clamp(stats.mediaSeconds, 0.0, duration) : 0;
-            trackProgress().Maximum(duration);
-            trackProgress().Value(elapsed);
-            elapsedText().Text(text(minutesAndSeconds(elapsed)));
-            remainingText().Text(text("-" + minutesAndSeconds(duration - elapsed)));
-        }
-        return;
-    }
     if (page_ != Page::diagnostics) return;
     if (state.clockMap) {
         const int64_t leaderTime = state.clockMap->leaderTimeFromLocal(asyncmusic::hostClockNanoseconds());
@@ -924,13 +1197,19 @@ void MainWindow::drawCharts(const GroupSession::Snapshot& state) {
 
 std::string MainWindow::report() const {
     const GroupSession::Snapshot state = engine_->session().snapshot();
+    const ShareCenter::State shares = engine_->shares().state();
     const auto output = engine_->output().status();
     const asyncmusic::RenderStats stats = engine_->session().renderer().latestStats();
     std::string report = "AsyncMusic diagnostics (Windows)\n";
     report += std::format("Device: {} ({:016x})\n", state.identity.name, state.identity.id);
-    report += std::format("Role: {} · {}\n", roleTitle(state.role), state.status);
-    report += std::format("Output: {} · {} · {:.0f} Hz, buffer {:.1f} ms, timestamp jitter {:.0f} µs, extra delay {:+.1f} ms\n", output.deviceName,
-        output.isRunning ? "running" : ("stopped " + output.error), output.sampleRate, output.bufferDuration * 1e3, output.timestampJitter, engine_->manualOffset());
+    report += std::format("Role: {} · {} · mode {}{}\n", roleTitle(state.role), state.status, shares.mode == Mode::listen ? "Listen" : "Share",
+        shares.discoveryError.empty() ? "" : " · discovery: " + shares.discoveryError);
+    if (shares.joined) report += std::format("Joined: {} at {}\n", shares.joined->info.name, shares.joined->address.toString());
+    if (shares.isSharing) report += std::format("Sharing: {} · {} listening\n", shares.source ? shares.source->name : "?", shares.listeners.size());
+    report += std::format("Nearby: {} share(s)\n", shares.nearby.size());
+    report += std::format("Output: {} · {} · {:.0f} Hz, buffer {:.1f} ms, timestamp jitter {:.0f} µs, extra delay {:+.1f} ms, volume {:.0f}%\n", output.deviceName,
+        output.isRunning ? "running" : ("stopped " + output.error), output.sampleRate, output.bufferDuration * 1e3, output.timestampJitter, engine_->manualOffset(),
+        engine_->volume() * 100);
     report += std::format("Playing: {}{} · channel {}\n", state.playback.isPlaying() ? engine_->session().describe(state.playback.source) : "nothing",
         state.isWaitingForAudio ? " (waiting for audio)" : "", channelTitle(state.channel));
     report += std::format("Render: playing {}, position {:.3f} s, error {:+.0f} µs, correction {:+.1f} ppm, buffered {:.1f} s, gaps {}, repositions {}, peak {:.4f}, host time {}\n",

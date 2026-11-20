@@ -60,6 +60,10 @@ public:
     void setManualOffset(double milliseconds);
     double manualOffset() const { return manualOffset_.load(); }
 
+    /// The gain applied to everything played, from 0 to 1 (changes are ramped over a buffer).
+    void setVolume(float volume);
+    float volume() const { return volume_.load(); }
+
     Status status() const;
 
 private:
@@ -75,6 +79,7 @@ private:
     std::atomic<bool> stopping_{false};
     std::atomic<bool> deviceChanged_{false};
     std::atomic<double> manualOffset_{0};
+    std::atomic<float> volume_{1};
     void* wake_ = nullptr;
     mutable std::mutex mutex_;
     Status status_;

@@ -10,12 +10,28 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
 
+            <ResourceDictionary.ThemeDictionaries>
+                <!-- Sharing is orange, like on the other platforms; listening uses the accent. -->
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="ShareTextBrush" Color="#C24E0C" />
+                    <SolidColorBrush x:Key="ShareFillBrush" Color="#D9590F" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="ShareTextBrush" Color="#FF9A52" />
+                    <SolidColorBrush x:Key="ShareFillBrush" Color="#FF8C3A" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="ShareTextBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                    <SolidColorBrush x:Key="ShareFillBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+
             <!-- A page's content column. It is centered by a grid column capped at this width
                  rather than by MaxWidth on the panel: WinUI centers a stretched element by its
                  desired width, so a column narrower than its maximum would sit off to the right. -->
-            <x:Double x:Key="ReadableColumnWidth">560</x:Double>
+            <x:Double x:Key="ReadableColumnWidth">640</x:Double>
             <Style x:Key="ReadableColumnStyle" TargetType="StackPanel">
-                <Setter Property="Padding" Value="16,20,16,28" />
+                <Setter Property="Padding" Value="24,16,24,28" />
             </Style>
 
             <!-- A rounded panel grouping related content. -->
@@ -26,6 +42,30 @@
                 <Setter Property="CornerRadius" Value="8" />
                 <Setter Property="Padding" Value="16" />
                 <Setter Property="Spacing" Value="12" />
+            </Style>
+
+            <!-- The same, for a card holding one element. -->
+            <Style x:Key="CardBorderStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="8" />
+                <Setter Property="Padding" Value="16" />
+            </Style>
+
+            <!-- A settings row: an icon, a title with an explanation, and its control on the right. -->
+            <Style x:Key="SettingsCardStyle" TargetType="Grid">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="8" />
+                <Setter Property="Padding" Value="16,12" />
+                <Setter Property="MinHeight" Value="68" />
+                <Setter Property="ColumnSpacing" Value="16" />
+            </Style>
+
+            <Style x:Key="SettingsSectionStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
+                <Setter Property="Margin" Value="1,24,0,6" />
             </Style>
 
             <!-- A card that is a button: a large row with an icon, a title and an explanation. -->
@@ -41,6 +81,11 @@
                 <Setter Property="Height" Value="44" />
                 <Setter Property="CornerRadius" Value="10" />
                 <Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+            </Style>
+
+            <!-- A large heading over a group of cards, like "Sharing Nearby". -->
+            <Style x:Key="SectionTitleStyle" TargetType="TextBlock" BasedOn="{StaticResource SubtitleTextBlockStyle}">
+                <Setter Property="FontSize" Value="18" />
             </Style>
 
             <Style x:Key="TitleBarButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">

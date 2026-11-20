@@ -5,6 +5,8 @@
 
 #include "AudioOutput.h"
 
+#include <algorithm>
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -206,6 +208,10 @@ void AudioOutput::setManualOffset(double milliseconds) {
     renderer_.setPresentationDelay(static_cast<int64_t>(milliseconds * 1e6));
 }
 
+void AudioOutput::setVolume(float volume) {
+    volume_ = std::clamp(volume, 0.0f, 1.0f);
+}
+
 AudioOutput::Status AudioOutput::status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return status_;
@@ -316,6 +322,7 @@ bool AudioOutput::play() {
         renderClient->ReleaseBuffer(bufferFrames, AUDCLNT_BUFFERFLAGS_SILENT);
     }
     uint64_t written = bufferFrames;
+    float gain = volume_.load() * volume_.load();
     result = client->Start();
     if (FAILED(result)) return fail(describe(result));
     status.isRunning = true;
@@ -367,10 +374,17 @@ bool AudioOutput::play() {
             break;
         }
         auto* samples = reinterpret_cast<float*>(data);
+        // A perceptual curve (the slider's middle is about -12 dB), ramped from the last
+        // buffer's gain so moving the slider doesn't click.
+        const float volume = volume_.load();
+        const float target = volume * volume;
+        const float step = (target - gain) / static_cast<float>(count);
         for (UINT32 i = 0; i < count; ++i) {
-            samples[2 * i] = left[i];
-            samples[2 * i + 1] = right[i];
+            gain += step;
+            samples[2 * i] = left[i] * gain;
+            samples[2 * i + 1] = right[i] * gain;
         }
+        gain = target;
         renderClient->ReleaseBuffer(count, 0);
         written += count;
     }

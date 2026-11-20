@@ -2,6 +2,7 @@
 # ui-remote.cmd runs it through run-interactive.ps1. Reads one request per line from
 # %USERPROFILE%\ui-request.txt and writes what happened to %USERPROFILE%\ui.log:
 #   invoke <name>     clicks the element with that automation name
+#   select <name>     selects the item with that name (a tab, radio button or list item)
 #   dump              lists the named elements
 #   rects             lists every element with its bounds (physical pixels)
 #   scroll <percent>  scrolls the visible scroll viewer vertically
@@ -73,6 +74,21 @@ try {
                     break
                 }
             }
+            Start-Sleep -Milliseconds 300
+        } elseif ($request.StartsWith("select ")) {
+            $target = $request.Substring(7)
+            $condition = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $target)
+            $element = $null
+            foreach ($candidate in $app.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+                $pattern = $null
+                if ($candidate.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+                    $element = $pattern
+                    break
+                }
+            }
+            if ($null -eq $element) { throw "No selectable element '$target'" }
+            $element.Select()
+            $out += "Selected $target"
             Start-Sleep -Milliseconds 300
         } elseif ($request.StartsWith("invoke ")) {
             $target = $request.Substring(7)
