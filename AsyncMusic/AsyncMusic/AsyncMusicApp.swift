@@ -19,9 +19,22 @@ struct AsyncMusicApp: App {
         #if os(macOS)
         // The Mac app lives in the menu bar; its panel is an AppKit window (`StatusItemController`).
         SettingsWindow(id: SettingsSectionID.windowID, groups: SettingsSectionID.groups) { section in
-            SettingsContent(section: section, client: appDelegate.client, openDiagnostics: { appDelegate.openDiagnostics() })
+            SettingsContent(
+                section: section,
+                client: appDelegate.client,
+                updateController: appDelegate.updateController,
+                openDiagnostics: { appDelegate.openDiagnostics() }
+            )
         }
         .defaultLaunchBehavior(.suppressed)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    appDelegate.updateController.checkForUpdates()
+                }
+                .disabled(appDelegate.updateController.isBusy)
+            }
+        }
         #else
         WindowGroup {
             ContentView()
@@ -44,15 +57,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindow: MainWindowController?
     private let dockIcon = DockIconPolicy()
     private var isStoppingServer = false
+    private var isRelaunchingForUpdate = false
+
+    lazy var updateController = UpdateController(
+        settings: settings,
+        client: client,
+        willPresentAlert: { [weak self] in self?.statusItem?.dismissPanel() },
+        prepareForRelaunch: { [weak self] in self?.isRelaunchingForUpdate = true }
+    )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         dockIcon.start()
         client.start()
-        let controller = StatusItemController(client: client)
+        let controller = StatusItemController(client: client, updateController: updateController)
         controller.onRemove = { [weak self] in self?.settings.showsMenuBarIcon = false }
         statusItem = controller
         mainWindow = MainWindowController(client: client)
         observePresentation(launching: true)
+        updateController.start()
         // `-OpenPanelAtLaunch YES` opens the panel right away, for checking it while developing.
         if UserDefaults.standard.bool(forKey: "OpenPanelAtLaunch") {
             // Once the menu bar has connected the status item.
@@ -105,6 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            [kAEQuitAll, kAEShutDown, kAERestart, kAEReallyLogOut].contains(reason.enumCodeValue) {
             return .terminateNow
         }
+        if isRelaunchingForUpdate { return .terminateNow }
         if isStoppingServer { return .terminateLater }
         guard client.isEnabled else { return .terminateNow }
 

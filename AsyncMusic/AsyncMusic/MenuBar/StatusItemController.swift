@@ -23,6 +23,7 @@ import SwiftUI
 /// user can also ⌘-drag it out of the menu bar, which `onRemove` reports.
 final class StatusItemController: NSObject, NSMenuDelegate {
     let client: ServiceClient
+    let updateController: UpdateController
     /// The user dragged the icon out of the menu bar.
     var onRemove: (() -> Void)?
 
@@ -49,13 +50,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         item.view = panelView
         return item
     }()
+    private lazy var checkForUpdatesItem: NSMenuItem = {
+        let item = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        item.target = self
+        return item
+    }()
     /// What the menu shows instead of the panel on a right-click.
     private lazy var contextItems: [NSMenuItem] = {
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         let quit = NSMenuItem(title: "Quit AsyncMusic", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
-        return [settings, .separator(), quit]
+        return [settings, checkForUpdatesItem, .separator(), quit]
     }()
     private let log = Logger(subsystem: AsyncMusicService.appBundleIdentifier, category: "StatusItem")
     private static let panelWidth: CGFloat = 340
@@ -63,8 +69,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var iconObservers: [NSObjectProtocol] = []
     private var visibilityObservation: NSKeyValueObservation?
 
-    init(client: ServiceClient) {
+    init(client: ServiceClient, updateController: UpdateController) {
         self.client = client
+        self.updateController = updateController
         super.init()
         statusItem.menu = menu
         statusItem.behavior = .removalAllowed
@@ -160,6 +167,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
+    func dismissPanel() {
+        closePanel()
+    }
+
     private func closePanel() {
         guard isPanelOpen else { return }
         menu.cancelTracking()
@@ -173,6 +184,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         case .rightMouseDown, .rightMouseUp: true
         case .leftMouseDown, .leftMouseUp: event?.modifierFlags.contains(.control) == true
         default: false
+        }
+        if isContextClick {
+            checkForUpdatesItem.isEnabled = !updateController.isBusy
         }
         log.debug("Menu opening for event \(String(describing: event?.type), privacy: .public); context menu: \(isContextClick)")
         let items = isContextClick ? contextItems : [panelItem]
@@ -212,6 +226,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             let window = NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.hasPrefix(SettingsSectionID.windowID) == true }
             if let window, !window.isKeyWindow { window.orderFrontRegardless() }
         }
+    }
+
+    @objc private func checkForUpdates() {
+        updateController.checkForUpdates()
     }
 
     func openDiagnostics() {

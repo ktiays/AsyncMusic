@@ -97,8 +97,18 @@ final class ServiceClient {
             try await Task.detached { try ServiceLauncher.stop() }.value
         } catch {
             isQuitting = false
-            launch()
+            if isEnabled { launch() }
             throw error
+        }
+    }
+
+    func resumeAfterCancelledQuit() {
+        guard isQuitting else { return }
+        isQuitting = false
+        if isEnabled {
+            launch()
+        } else {
+            status = .off
         }
     }
 

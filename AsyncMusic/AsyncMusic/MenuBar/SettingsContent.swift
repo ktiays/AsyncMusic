@@ -24,7 +24,7 @@ enum SettingsSectionID: Hashable {
             SettingsSection("Share Alerts", id: .alerts, systemImage: "bell.badge", iconColor: .red,
                             keywords: ["Notifications"]),
             SettingsSection("About", id: .about, systemImage: "info.circle", iconColor: .gray,
-                            keywords: ["Version", "Diagnostics", "Quit"]),
+                            keywords: ["Version", "Update", "Updates", "Diagnostics", "Quit"]),
         ]),
     ]
 }
@@ -33,6 +33,7 @@ enum SettingsSectionID: Hashable {
 struct SettingsContent: View {
     let section: SettingsSectionID
     let client: ServiceClient
+    let updateController: UpdateController
     var openDiagnostics: () -> Void
 
     @Bindable private var settings = AppSettings.shared
@@ -96,7 +97,20 @@ struct SettingsContent: View {
             }
         case .about:
             Section {
-                LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0")
+                LabeledContent {
+                    Button("Check Now") {
+                        updateController.checkForUpdates()
+                    }
+                    .disabled(updateController.isBusy)
+                } label: {
+                    Text("Version \(updateController.currentVersionDescription)")
+                    Text(updateStatus)
+                }
+                Toggle("Check for Updates Automatically", isOn: $settings.isAutomaticUpdateCheckEnabled)
+            } header: {
+                Text("Updates")
+            }
+            Section {
                 LabeledContent("Diagnostics") {
                     Button("Open…", action: openDiagnostics)
                 }
@@ -107,6 +121,21 @@ struct SettingsContent: View {
                 }
             } footer: {
                 Text("When you quit, you can keep AsyncMusic Server running or quit it too.")
+            }
+        }
+    }
+
+    private var updateStatus: String {
+        switch updateController.activity {
+        case .checking:
+            "Checking for updates…"
+        case .installing:
+            "Installing update…"
+        case .idle:
+            if let lastCheckDate = updateController.lastCheckDate {
+                "Last checked \(lastCheckDate.formatted(date: .abbreviated, time: .shortened))"
+            } else {
+                "Never checked"
             }
         }
     }
