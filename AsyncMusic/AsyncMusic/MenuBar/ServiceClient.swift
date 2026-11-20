@@ -191,7 +191,23 @@ final class ServiceClient {
     }
 
     func select(_ source: ShareSource) {
-        state.shareSource = source
+        if state.isSharing {
+            if let current = state.shareSource, current.isSameTarget(as: source) {
+                state.shareSource = source
+                if !state.isSourceActive {
+                    state.isSourceActive = true
+                    state.isSourcePaused = false
+                    state.shareProblem = nil
+                }
+            } else {
+                state.shareSource = source
+                state.isSourceActive = true
+                state.isSourcePaused = false
+                state.shareProblem = nil
+            }
+        } else {
+            state.shareSource = source
+        }
         send(.selectSource(source))
     }
 
@@ -203,6 +219,20 @@ final class ServiceClient {
 
     func startSharing() {
         send(.startSharing)
+    }
+
+    func pauseSharing() {
+        state.isSourceActive = false
+        state.isSourcePaused = true
+        state.shareProblem = nil
+        send(.pauseSharing)
+    }
+
+    func resumeSharing() {
+        state.isSourceActive = true
+        state.isSourcePaused = false
+        state.shareProblem = nil
+        send(.resumeSharing)
     }
 
     func stopSharing() {

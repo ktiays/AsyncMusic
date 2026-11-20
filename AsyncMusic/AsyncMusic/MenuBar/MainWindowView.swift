@@ -199,46 +199,82 @@ private struct SharePage: View {
     let client: ServiceClient
 
     var body: some View {
-        if client.state.isSharing {
-            SharingPage(client: client)
-        } else {
-            HStack(spacing: 0) {
-                SourceList(client: client)
-                    .frame(width: 240)
-                Divider()
+        HStack(spacing: 0) {
+            SourceList(client: client)
+                .frame(width: 240)
+            Divider()
+            if client.state.isSharing {
+                SharingPage(client: client)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
                 SourceDetail(client: client)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .refreshesApplications(client)
         }
+        .refreshesApplications(client)
     }
 }
 
 /// The apps playing audio, in a sidebar, and a button to choose a file under them; choosing one
-/// selects it on the server.
+/// selects it on the server (switching the live share when already sharing).
 private struct SourceList: View {
     let client: ServiceClient
+
+    private static let fileTag = "file"
 
     var body: some View {
         let state = client.state
         List(selection: Binding(get: { selectedTag(state.shareSource) }, set: select)) {
             Section("Apps") {
                 ForEach(state.applications) { application in
-                    Label {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(application.name).lineLimit(1)
-                            Text(application.isPlaying ? "Playing now" : "Quiet").font(.caption).foregroundStyle(.secondary)
+                    let isShared = state.isSharing && state.shareSource?.applicationID == application.id
+                    HStack(spacing: 8) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(application.name).lineLimit(1)
+                                Text(application.isPlaying ? "Playing now" : "Quiet").font(.caption).foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            AppIcon(url: application.appURL, size: 24)
                         }
-                    } icon: {
-                        AppIcon(url: application.appURL, size: 24)
+                        Spacer(minLength: 0)
+                        if isShared {
+                            Image(systemName: state.isSourceActive ? "waveform" : "pause.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(state.isSourceActive ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                                .symbolEffect(.variableColor.iterative, isActive: state.isSourceActive)
+                        }
                     }
-                    .tag(application.id)
+                    .tag("app:\(application.id)")
                 }
                 if state.applications.isEmpty {
                     Text(state.applicationsError ?? "Open an app that plays audio.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .selectionDisabled()
+                }
+            }
+            if case let .file(url) = state.shareSource {
+                Section("File") {
+                    HStack(spacing: 8) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(url.deletingPathExtension().lastPathComponent).lineLimit(1)
+                                Text("Audio file").font(.caption).foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: "music.note")
+                                .frame(width: 24, height: 24)
+                        }
+                        Spacer(minLength: 0)
+                        if state.isSharing {
+                            Image(systemName: state.isSourceActive ? "waveform" : "pause.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(state.isSourceActive ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                                .symbolEffect(.variableColor.iterative, isActive: state.isSourceActive)
+                        }
+                    }
+                    .tag(Self.fileTag)
                 }
             }
         }
@@ -262,12 +298,18 @@ private struct SourceList: View {
     }
 
     private func selectedTag(_ source: ShareSource?) -> String? {
-        if case let .application(application) = source { application.id } else { nil }
+        switch source {
+        case let .application(application): "app:\(application.id)"
+        case .file: Self.fileTag
+        case nil: nil
+        }
     }
 
     private func select(_ tag: String?) {
         guard let tag, tag != selectedTag(client.state.shareSource),
-              let application = client.state.applications.first(where: { $0.id == tag }) else { return }
+              tag.hasPrefix("app:") else { return }
+        let id = String(tag.dropFirst(4))
+        guard let application = client.state.applications.first(where: { $0.id == id }) else { return }
         client.select(.application(application))
     }
 }
@@ -335,29 +377,35 @@ private struct SharingPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 NetworkProblems(state: state)
-                HStack(spacing: 18) {
-                    if let source = state.shareSource {
-                        SourceArtwork(source: source, size: 84)
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label {
-                            Text("Sharing")
-                        } icon: {
-                            Circle().fill(.orange).frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(spacing: 18) {
+                        if let source = state.shareSource {
+                            SourceArtwork(source: source, size: 76)
                         }
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.orange)
-                        Text(state.shareSource?.name ?? "Audio").font(.title2.weight(.bold)).lineLimit(1)
-                        Text(state.shareProblem ?? "Seen as “\(state.deviceName)”").foregroundStyle(.secondary).lineLimit(1)
+                        VStack(alignment: .leading, spacing: 4) {
+                            statusBadge(state)
+                            Text(state.shareSource?.name ?? "Audio").font(.title2.weight(.bold)).lineLimit(1)
+                            Text(subtitle(state)).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 12)
-                    Button(role: .destructive) {
-                        client.stopSharing()
-                    } label: {
-                        Text("Stop Sharing").frame(minWidth: 96)
+                    Divider()
+                    HStack(spacing: 12) {
+                        sourceToggleButton(state)
+                        if state.shareSource?.isFile == true {
+                            Button("Choose Another File…") { client.chooseFile() }
+                                .buttonStyle(.link)
+                        }
+                        Spacer(minLength: 12)
+                        Button(role: .destructive) {
+                            client.stopSharing()
+                        } label: {
+                            Text("Stop Sharing").frame(minWidth: 96)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.large)
+                        .help("Stop sharing and disconnect listeners")
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.large)
                 }
                 .padding(20)
                 .card(cornerRadius: 20)
@@ -398,6 +446,61 @@ private struct SharingPage: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func statusBadge(_ state: ServerState) -> some View {
+        if state.isSourceActive {
+            Label {
+                Text("Sharing")
+            } icon: {
+                Circle().fill(.orange).frame(width: 8, height: 8)
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.orange)
+        } else if state.isSourcePaused {
+            Label("Paused", systemImage: "pause.fill")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+        } else {
+            Label {
+                Text("Stopped")
+            } icon: {
+                Circle().fill(.secondary).frame(width: 8, height: 8)
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func subtitle(_ state: ServerState) -> String {
+        if let problem = state.shareProblem { return problem }
+        if state.isSourcePaused { return "Paused · Seen as “\(state.deviceName)”" }
+        if !state.isSourceActive { return "Stopped · Seen as “\(state.deviceName)”" }
+        return "Seen as “\(state.deviceName)”"
+    }
+
+    @ViewBuilder
+    private func sourceToggleButton(_ state: ServerState) -> some View {
+        let isFile = state.shareSource?.isFile == true
+        if state.isSourceActive {
+            Button {
+                client.pauseSharing()
+            } label: {
+                Label(isFile ? "Pause" : "Pause App Audio", systemImage: "pause.fill")
+            }
+            .buttonStyle(.glass)
+            .controlSize(.large)
+        } else {
+            Button {
+                client.resumeSharing()
+            } label: {
+                Label(isFile ? "Resume" : "Resume App Audio", systemImage: "play.fill")
+            }
+            .buttonStyle(.glassProminent)
+            .tint(.orange)
+            .controlSize(.large)
         }
     }
 }

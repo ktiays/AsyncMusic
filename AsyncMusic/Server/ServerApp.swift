@@ -83,6 +83,8 @@ final class ServerDelegate: NSObject, NSApplicationDelegate {
         case let .selectSource(source): center.select(source)
         case .chooseFile: center.chooseFile()
         case .startSharing: center.startSharing()
+        case .pauseSharing: center.pauseSharing()
+        case .resumeSharing: center.resumeSharing()
         case .stopSharing: center.stopSharing()
         case let .setLayout(layout): center.setSpeakerLayout(layout.speakerLayout)
         case .openDiagnostics: openDiagnostics()

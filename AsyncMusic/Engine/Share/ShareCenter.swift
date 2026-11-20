@@ -49,6 +49,10 @@ final class ShareCenter {
     private(set) var isListeningPaused = false
     /// Sharing a file: where it was paused, in media nanoseconds; nil while it plays (or before).
     private(set) var pausedPosition: Int64?
+    #if os(macOS)
+    /// Sharing an app: set when the user interrupts app audio while keeping the share live.
+    private(set) var isAppAudioPaused = false
+    #endif
 
     /// Called when a new alert arrives, for the window that shows it.
     @ObservationIgnored var onAlert: (() -> Void)?
@@ -173,8 +177,21 @@ final class ShareCenter {
     // MARK: - Sharing
 
     func select(_ source: ShareSource) {
-        guard !isSharing else { return }
+        guard isSharing else {
+            shareSource = source
+            return
+        }
+        // Already sharing: switch the live session to `source` without disconnecting listeners.
+        if let current = shareSource, current.isSameTarget(as: source) {
+            shareSource = source
+            if !isSourceActive {
+                resumeSharing()
+            }
+            return
+        }
         shareSource = source
+        activateSelectedSource()
+        updateAnnouncement()
     }
 
     #if os(macOS)
@@ -215,9 +232,24 @@ final class ShareCenter {
     #endif
 
     func startSharing() {
-        guard let shareSource else { return }
+        guard shareSource != nil else { return }
         if mode != .share { setMode(.share) }
-        session.setRole(.leader)
+        if !isSharing {
+            session.setRole(.leader)
+            isSharing = true
+            announcedInfo = nil
+        }
+        activateSelectedSource()
+        updateAnnouncement()
+    }
+
+    private func activateSelectedSource() {
+        guard let shareSource else { return }
+        playsWhenLoaded = false
+        pausedPosition = nil
+        #if os(macOS)
+        isAppAudioPaused = false
+        #endif
         switch shareSource {
         case let .application(application):
             #if os(macOS)
@@ -227,12 +259,10 @@ final class ShareCenter {
             _ = application
             #endif
         case let .file(url):
+            session.stopPlayback()
             playsWhenLoaded = true
             session.loadTrack(from: url)
         }
-        isSharing = true
-        pausedPosition = nil
-        announcedInfo = nil
     }
 
     func stopSharing() {
@@ -240,6 +270,10 @@ final class ShareCenter {
         isSharing = false
         playsWhenLoaded = false
         pausedPosition = nil
+        #if os(macOS)
+        isAppAudioPaused = false
+        session.applicationAudio.clearError()
+        #endif
         announcedInfo = nil
         discovery.stop()
         session.setRole(.off)
@@ -247,6 +281,36 @@ final class ShareCenter {
 
     func setSpeakerLayout(_ layout: SpeakerLayout) {
         session.setSpeakerLayout(layout)
+    }
+
+    /// Whether the selected source is currently capturing, loading or playing on the group.
+    var isSourceActive: Bool {
+        guard isSharing, let shareSource else { return false }
+        switch shareSource {
+        case .application:
+            #if os(macOS)
+            return session.applicationAudio.isCapturing
+            #else
+            return false
+            #endif
+        case .file:
+            return isFilePlaying || session.isLoadingTrack || playsWhenLoaded
+        }
+    }
+
+    /// Whether the user paused or interrupted the selected source while keeping the share live.
+    var isSourcePaused: Bool {
+        guard isSharing, let shareSource else { return false }
+        switch shareSource {
+        case .application:
+            #if os(macOS)
+            return isAppAudioPaused && !session.applicationAudio.isCapturing && session.applicationAudio.error == nil
+            #else
+            return false
+            #endif
+        case .file:
+            return pausedPosition != nil && !isFilePlaying
+        }
     }
 
     /// The file being shared, once loaded.
@@ -273,20 +337,64 @@ final class ShareCenter {
         return min(max(Double(position) / 1e9, 0), file.duration)
     }
 
-    /// Pauses the shared file on every device, remembering where.
+    /// Interrupts or pauses the shared audio on every device while keeping the share and its
+    /// listeners connected. For an app, capture stops so the app plays locally again; for a file,
+    /// its position is remembered.
     func pauseSharing() {
-        guard isFilePlaying else { return }
-        pausedPosition = Int64(filePosition * 1e9)
-        session.stopPlayback()
+        guard isSharing, let shareSource else { return }
+        switch shareSource {
+        case .application:
+            #if os(macOS)
+            guard session.applicationAudio.isCapturing else { return }
+            isAppAudioPaused = true
+            session.applicationAudio.clearError()
+            session.stopPlayback()
+            #endif
+        case .file:
+            if isFilePlaying {
+                pausedPosition = Int64(filePosition * 1e9)
+                session.stopPlayback()
+            } else if session.isLoadingTrack || playsWhenLoaded {
+                playsWhenLoaded = false
+                pausedPosition = 0
+                session.stopPlayback()
+            }
+        }
     }
 
-    /// Plays the shared file again on every device: from where it was paused, or from the top
-    /// once it has finished.
+    /// Resumes sharing the selected source to the connected listeners: re-taps the selected app,
+    /// or plays the shared file from where it was paused (or from the top once finished).
     func resumeSharing() {
-        guard let file = sharedFile, !isFilePlaying else { return }
-        let position = pausedPosition ?? 0
-        pausedPosition = nil
-        session.play(source: file.id, from: position)
+        guard isSharing, let shareSource else { return }
+        switch shareSource {
+        case let .application(application):
+            #if os(macOS)
+            guard !session.applicationAudio.isCapturing else { return }
+            isAppAudioPaused = false
+            catalog.refresh()
+            let fresh = catalog.applications.first { $0.id == application.id } ?? application
+            self.shareSource = .application(fresh)
+            session.selectAudioApplication(fresh)
+            session.playSelectedSource()
+            updateAnnouncement()
+            #else
+            _ = application
+            #endif
+        case let .file(url):
+            guard !isFilePlaying else { return }
+            if let file = sharedFile {
+                let position = pausedPosition ?? 0
+                pausedPosition = nil
+                session.play(source: file.id, from: position)
+            } else if !session.isLoadingTrack {
+                pausedPosition = nil
+                playsWhenLoaded = true
+                session.loadTrack(from: url)
+            } else {
+                pausedPosition = nil
+                playsWhenLoaded = true
+            }
+        }
     }
 
     /// Moves the shared file to `seconds` on every device; a paused file stays paused there.
@@ -326,9 +434,20 @@ final class ShareCenter {
         }
         state.volume = session.player.volume
 
+        #if os(macOS)
+        if case let .application(current) = shareSource,
+           let fresh = catalog.applications.first(where: { $0.id == current.id }) {
+            state.shareSource = .application(fresh)
+        } else {
+            state.shareSource = shareSource
+        }
+        #else
         state.shareSource = shareSource
+        #endif
         state.isSharing = isSharing
         if isSharing {
+            state.isSourceActive = isSourceActive
+            state.isSourcePaused = isSourcePaused
             state.shareProblem = shareProblem
             state.listeners = listeners.map { member in
                 let channel = session.activeChannels[member.id].map(ServerState.Channel.init)
@@ -355,8 +474,9 @@ final class ShareCenter {
 
     private var shareProblem: String? {
         #if os(macOS)
-        if let error = session.applicationAudio.error { return error }
+        if case .application = shareSource, let error = session.applicationAudio.error { return error }
         #endif
+        if shareSource?.isFile == true, let error = session.trackLoadError { return error }
         if session.isLoadingTrack || playsWhenLoaded { return "Loading…" }
         #if os(macOS)
         if session.applicationAudio.isWaitingForAudio { return "Waiting for audio…" }

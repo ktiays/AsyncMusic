@@ -13,7 +13,8 @@ nonisolated final class ProcessTapStreamFeeder: @unchecked Sendable {
 
     var onReady: (@Sendable (Stream) -> Void)?
     var onFailure: (@Sendable (String) -> Void)?
-    private let queue = DispatchQueue(label: "me.ktiays.asyncmusic.app-audio", qos: .userInitiated)
+    /// Shared across feeders so tearing down the previous tap finishes before the next tap opens.
+    private static let queue = DispatchQueue(label: "me.ktiays.asyncmusic.app-audio", qos: .userInitiated)
     private let application: AudioApplication
     private var capture: ApplicationAudioCapture?
     private var timer: DispatchSourceTimer?
@@ -27,7 +28,7 @@ nonisolated final class ProcessTapStreamFeeder: @unchecked Sendable {
     init(application: AudioApplication) { self.application = application }
 
     func start() {
-        queue.async { [self] in
+        Self.queue.async { [self] in
             do {
                 let capture = ApplicationAudioCapture(processes: application.processIDs, bundleIDs: application.bundleIDs)
                 self.capture = capture
@@ -36,7 +37,7 @@ nonisolated final class ProcessTapStreamFeeder: @unchecked Sendable {
                 buffer = StreamBuffer.make(sampleRate: rate, capacity: Int(rate * 12), startFrame: 0)
                 timeline = LiveAudioTimeline(sampleRate: rate)
                 nextProcessCheck = HostClock.now() + 1_000_000_000
-                let timer = DispatchSource.makeTimerSource(queue: queue)
+                let timer = DispatchSource.makeTimerSource(queue: Self.queue)
                 timer.schedule(deadline: .now(), repeating: .milliseconds(5))
                 timer.setEventHandler { [weak self] in self?.pump() }
                 self.timer = timer
@@ -45,7 +46,7 @@ nonisolated final class ProcessTapStreamFeeder: @unchecked Sendable {
         }
     }
 
-    func stop() { queue.async { [self] in stopOnQueue() } }
+    func stop() { Self.queue.async { [self] in stopOnQueue() } }
 
     private func stopOnQueue() {
         timer?.cancel()

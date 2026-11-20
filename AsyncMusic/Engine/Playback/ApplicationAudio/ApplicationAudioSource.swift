@@ -100,6 +100,10 @@ final class ApplicationAudioSource {
         sourceID = nil
     }
 
+    func clearError() {
+        error = nil
+    }
+
     private func failed(_ message: String) {
         stop()
         error = message

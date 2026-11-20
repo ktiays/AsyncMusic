@@ -65,6 +65,7 @@ final class ClockSyncSession {
     let channelSwitchLead: Int64 = 400_000_000
 
     private(set) var isLoadingTrack = false
+    private(set) var trackLoadError: String?
     /// The file the leader plays with "Play file".
     private(set) var selectedTrack: MediaFile?
 
@@ -134,6 +135,7 @@ final class ClockSyncSession {
     /// Identifies the play request whose adaptive start is pending, so a newer request or a
     /// stop cancels it.
     private var pendingStart: UUID?
+    private var trackLoadToken: UUID?
     private var endOfTrackTask: Task<Void, Never>?
     /// The layout last sent to followers, so a layout change is announced even if no device's
     /// channel changed (e.g. a stereo pair still waiting for its second device).
@@ -274,6 +276,10 @@ final class ClockSyncSession {
 
     #if os(macOS)
     func selectAudioApplication(_ application: AudioApplication) {
+        trackLoadToken = nil
+        isLoadingTrack = false
+        trackLoadError = nil
+        selectedTrack = nil
         stopPlayback()
         applicationAudio.select(application)
     }
@@ -336,6 +342,12 @@ final class ClockSyncSession {
 
     /// Leader only: stops playback on every device.
     func stopPlayback() {
+        let wasActive: Bool = {
+            #if os(macOS)
+            if applicationAudio.isCapturing || player.liveStreamSource != nil { return true }
+            #endif
+            return player.playback.isPlaying() || pendingStart != nil
+        }()
         #if os(macOS)
         applicationAudio.stop()
         player.clearLiveStream()
@@ -345,7 +357,7 @@ final class ClockSyncSession {
         endOfTrackTask?.cancel()
         leader.setPlayback(.stopped())
         player.update(playback: .stopped())
-        append("Stop")
+        if wasActive { append("Stop") }
     }
 
     /// Stops the group once the file in `state` has played to its end.
@@ -365,13 +377,22 @@ final class ClockSyncSession {
     /// Reads a file's format and makes it available for playback. Followers get it streamed
     /// (or play their own copy, matched by content, if they loaded the same file).
     func loadTrack(from url: URL) {
+        let token = UUID()
+        trackLoadToken = token
         isLoadingTrack = true
+        trackLoadError = nil
+        selectedTrack = nil
         Task {
-            defer { isLoadingTrack = false }
+            defer {
+                if self.trackLoadToken == token {
+                    self.isLoadingTrack = false
+                }
+            }
             do {
                 let track = try await Task.detached(priority: .userInitiated) {
                     try MediaFile.load(contentsOf: url)
                 }.value
+                guard self.trackLoadToken == token else { return }
                 player.add(track)
                 #if os(macOS)
                 if applicationAudio.isCapturing { stopPlayback() }
@@ -380,6 +401,8 @@ final class ClockSyncSession {
                 selectedTrack = track
                 append(String(format: "Loaded “%@” (%.1fs, id %016llx)", track.name, track.duration, track.id))
             } catch {
+                guard self.trackLoadToken == token else { return }
+                trackLoadError = error.localizedDescription
                 append("Load failed: \(error.localizedDescription)")
             }
         }

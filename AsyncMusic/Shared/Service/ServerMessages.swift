@@ -87,6 +87,20 @@ nonisolated enum ShareSource: Equatable, Codable, Sendable {
     var isFile: Bool {
         if case .file = self { true } else { false }
     }
+
+    var applicationID: String? {
+        if case let .application(application) = self { application.id } else { nil }
+    }
+
+    /// Whether `other` refers to the same source, ignoring live fields like `isPlaying` or
+    /// refreshed `processIDs` on an `AudioApplication`.
+    func isSameTarget(as other: ShareSource) -> Bool {
+        switch (self, other) {
+        case let (.application(a), .application(b)): a.id == b.id
+        case let (.file(a), .file(b)): a == b
+        default: false
+        }
+    }
 }
 
 /// How a joined share's clock sync is going.
@@ -194,6 +208,10 @@ nonisolated struct ServerState: Equatable, Codable, Sendable {
     // Sharing
     var shareSource: ShareSource?
     var isSharing = false
+    /// Whether the shared source is currently capturing, loading or playing on the group.
+    var isSourceActive = false
+    /// Whether the user paused or interrupted the shared source while keeping the share live.
+    var isSourcePaused = false
     /// Why sharing isn't playing yet, or nil when it is.
     var shareProblem: String?
     var layout = Layout.everywhere
@@ -269,6 +287,8 @@ nonisolated enum ServerCommand: Codable, Sendable {
     /// Shows an open panel from the server, which is the process that reads the file.
     case chooseFile
     case startSharing
+    case pauseSharing
+    case resumeSharing
     case stopSharing
     case setLayout(ServerState.Layout)
 
