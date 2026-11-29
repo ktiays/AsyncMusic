@@ -137,6 +137,8 @@ private:
         int64_t mixFromLeaderTime = 0;
     };
 
+    static StereoSample interpolate(const StreamBuffer& buffer, const FrameRange& range, double position, const float* table, bool unitCutoff);
+
     void renderStream(const StreamBuffer& buffer, double sourceRate, double increment, int frameCount, double outputRate, float* left, float* right);
     void applyMix(const ChannelMix& target, int frameCount, float* left, float* right);
     void publishStats();
@@ -160,6 +162,10 @@ private:
     double integral_ = 0;
     /// The channel mix applied at the end of the last cycle.
     ChannelMix appliedMix_;
+    /// Preallocated polyphase table for downsampling (`sourceRate > outputRate`); rebuilt in place
+    /// without allocating whenever the downsampling ratio changes.
+    std::vector<float> downsampleTable_;
+    double downsampleRatio_ = 0;
     RenderStats stats_;
 } SWIFT_SHARED_REFERENCE(asyncmusic_renderer_retain, asyncmusic_renderer_release);
 

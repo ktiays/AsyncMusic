@@ -6,6 +6,7 @@
 #include "asyncmusic/renderer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace asyncmusic {
@@ -14,26 +15,68 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-/// Four-point cubic Hermite interpolation.
-inline float hermite(float y0, float y1, float y2, float y3, float t) {
-    const float c1 = 0.5f * (y2 - y0);
-    const float c2 = y0 - 2.5f * y1 + 2 * y2 - 0.5f * y3;
-    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-    return ((c3 * t + c2) * t + c1) * t + y1;
+constexpr int kSincHalfTaps = 32;
+constexpr int kSincTaps = kSincHalfTaps * 2;
+constexpr int kSincPhases = 256;
+constexpr size_t kSincTableSize = static_cast<size_t>(kSincPhases + 1) * static_cast<size_t>(kSincTaps);
+constexpr double kKaiserBeta = 8.6;
+
+double besselI0(double x) {
+    double sum = 1.0;
+    double term = 1.0;
+    const double quarterX2 = 0.25 * x * x;
+    for (int k = 1; k <= 30; ++k) {
+        const double kf = static_cast<double>(k);
+        term *= quarterX2 / (kf * kf);
+        sum += term;
+        if (term < sum * 1e-15) break;
+    }
+    return sum;
 }
 
-/// Interpolates the stream at a fractional frame position; silence outside `range`.
-inline StereoSample interpolate(const StreamBuffer& buffer, const FrameRange& range, double position) {
-    const double base = std::floor(position);
-    const auto index = static_cast<int64_t>(base);
-    if (index + 2 < range.lowerBound || index - 1 >= range.upperBound) return {};
-    const auto t = static_cast<float>(position - base);
-    auto value = [&](int64_t frame) { return range.contains(frame) ? buffer.sampleAt(frame) : StereoSample{}; };
-    const StereoSample y0 = value(index - 1), y1 = value(index), y2 = value(index + 1), y3 = value(index + 2);
-    return StereoSample{
-        hermite(y0.left, y1.left, y2.left, y3.left, t),
-        hermite(y0.right, y1.right, y2.right, y3.right, t),
-    };
+void buildSincTable(float* table, double cutoff) {
+    std::fill_n(table, kSincTableSize, 0.0f);
+    const double denom = besselI0(kKaiserBeta);
+    std::array<double, kSincTaps> weights{};
+    for (int phase = 0; phase <= kSincPhases; ++phase) {
+        if (cutoff >= 1.0) {
+            if (phase == 0) {
+                table[kSincHalfTaps - 1] = 1.0f;
+                continue;
+            }
+            if (phase == kSincPhases) {
+                table[static_cast<size_t>(kSincPhases) * kSincTaps + kSincHalfTaps] = 1.0f;
+                continue;
+            }
+        }
+        const double fraction = static_cast<double>(phase) / static_cast<double>(kSincPhases);
+        double sum = 0.0;
+        for (int tap = 0; tap < kSincTaps; ++tap) {
+            const int k = tap - (kSincHalfTaps - 1);
+            const double x = static_cast<double>(k) - fraction;
+            const double u = x / static_cast<double>(kSincHalfTaps);
+            const double window = u * u >= 1.0 ? 0.0 : besselI0(kKaiserBeta * std::sqrt(1.0 - u * u)) / denom;
+            const double sx = cutoff * x;
+            const double sinc = std::abs(sx) < 1e-12 ? 1.0 : std::sin(kPi * sx) / (kPi * sx);
+            const double w = sinc * window;
+            weights[static_cast<size_t>(tap)] = w;
+            sum += w;
+        }
+        const double invSum = sum != 0.0 ? 1.0 / sum : 0.0;
+        float* row = table + static_cast<size_t>(phase) * kSincTaps;
+        for (int tap = 0; tap < kSincTaps; ++tap) {
+            row[tap] = static_cast<float>(weights[static_cast<size_t>(tap)] * invSum);
+        }
+    }
+}
+
+const std::vector<float>& unitSincTable() {
+    static const std::vector<float> table = [] {
+        std::vector<float> result(kSincTableSize, 0.0f);
+        buildSincTable(result.data(), 1.0);
+        return result;
+    }();
+    return table;
 }
 
 /// One click `sinceBeat` seconds after its beat; silence once it has died away.
@@ -64,7 +107,62 @@ StereoSample channelTestSample(double seconds) {
     return isRight ? StereoSample{0, value} : StereoSample{value, 0};
 }
 
-SyncedRenderer::SyncedRenderer(const RendererConfiguration& configuration) : configuration_(configuration) {}
+SyncedRenderer::SyncedRenderer(const RendererConfiguration& configuration)
+    : configuration_(configuration), downsampleTable_(kSincTableSize, 0.0f) {
+    // Warm up the shared unit-cutoff table off the real-time audio thread.
+    (void)unitSincTable();
+}
+
+StereoSample SyncedRenderer::interpolate(const StreamBuffer& buffer, const FrameRange& range, double position, const float* table, bool unitCutoff) {
+    const double base = std::floor(position);
+    const auto index = static_cast<int64_t>(base);
+    if (index + kSincHalfTaps < range.lowerBound || index - (kSincHalfTaps - 1) >= range.upperBound) return {};
+    const double fraction = position - base;
+    if (unitCutoff && fraction == 0.0) {
+        return range.contains(index) ? buffer.sampleAt(index) : StereoSample{};
+    }
+
+    const double phaseScaled = fraction * static_cast<double>(kSincPhases);
+    const int phase = std::min(static_cast<int>(phaseScaled), kSincPhases - 1);
+    const auto alpha = static_cast<float>(phaseScaled - static_cast<double>(phase));
+    const float oneMinusAlpha = 1.0f - alpha;
+    const float* row0 = table + static_cast<size_t>(phase) * kSincTaps;
+    const float* row1 = row0 + kSincTaps;
+
+    const int64_t firstFrame = index - (kSincHalfTaps - 1);
+    float accL = 0.0f;
+    float accR = 0.0f;
+    if (firstFrame >= range.lowerBound && firstFrame + kSincTaps <= range.upperBound) {
+        const int startSlot = buffer.slot(firstFrame);
+        if (startSlot + kSincTaps <= buffer.capacity_) {
+            const float* srcL = buffer.left_.data() + startSlot;
+            const float* srcR = buffer.right_.data() + startSlot;
+            for (int tap = 0; tap < kSincTaps; ++tap) {
+                const float w = row0[tap] * oneMinusAlpha + row1[tap] * alpha;
+                accL += srcL[tap] * w;
+                accR += srcR[tap] * w;
+            }
+            return StereoSample{accL, accR};
+        }
+        for (int tap = 0; tap < kSincTaps; ++tap) {
+            const float w = row0[tap] * oneMinusAlpha + row1[tap] * alpha;
+            const StereoSample s = buffer.sampleAt(firstFrame + tap);
+            accL += s.left * w;
+            accR += s.right * w;
+        }
+        return StereoSample{accL, accR};
+    }
+
+    for (int tap = 0; tap < kSincTaps; ++tap) {
+        const int64_t frame = firstFrame + tap;
+        if (!range.contains(frame)) continue;
+        const float w = row0[tap] * oneMinusAlpha + row1[tap] * alpha;
+        const StereoSample s = buffer.sampleAt(frame);
+        accL += s.left * w;
+        accR += s.right * w;
+    }
+    return StereoSample{accL, accR};
+}
 
 void SyncedRenderer::setClockMap(const ClockMap& map) {
     std::lock_guard<std::mutex> lock(controlMutex_);
@@ -244,7 +342,6 @@ void SyncedRenderer::applyMix(const ChannelMix& target, int frameCount, float* l
 
 void SyncedRenderer::renderStream(const StreamBuffer& buffer, double sourceRate, double increment, int frameCount, double outputRate, float* left, float* right) {
     const FrameRange range = buffer.validRange();
-    // Interpolation reads up to two frames past the position.
     const double lastReadable = static_cast<double>(range.upperBound) - 3;
     const bool hasData = static_cast<double>(range.lowerBound) <= position_ && position_ <= lastReadable;
     if (hasData && inStreamGap_) {
@@ -255,14 +352,27 @@ void SyncedRenderer::renderStream(const StreamBuffer& buffer, double sourceRate,
         inStreamGap_ = true;
     }
 
+    const bool downsampling = sourceRate > outputRate * 1.002;
+    const float* table = nullptr;
+    if (downsampling) {
+        const double ratio = outputRate / sourceRate;
+        if (std::abs(ratio - downsampleRatio_) > 1e-4) {
+            buildSincTable(downsampleTable_.data(), 0.95 * std::max(ratio, 0.05));
+            downsampleRatio_ = ratio;
+        }
+        table = downsampleTable_.data();
+    } else {
+        table = unitSincTable().data();
+    }
+
     for (int frame = 0; frame < frameCount; ++frame) {
-        const StereoSample sample = interpolate(buffer, range, position_ + frame * increment);
+        const StereoSample sample = interpolate(buffer, range, position_ + frame * increment, table, !downsampling);
         left[frame] = sample.left;
         right[frame] = sample.right;
     }
     // The writer only overwrites frames far behind playback, but if it ever lapped us
     // mid-read, play silence rather than whatever it wrote there.
-    const int64_t oldestRead = std::max(range.lowerBound, static_cast<int64_t>(std::floor(position_)) - 1);
+    const int64_t oldestRead = std::max(range.lowerBound, static_cast<int64_t>(std::floor(position_)) - (kSincHalfTaps - 1));
     if (!buffer.isStillValid(oldestRead)) {
         std::fill(left, left + frameCount, 0.0f);
         std::fill(right, right + frameCount, 0.0f);

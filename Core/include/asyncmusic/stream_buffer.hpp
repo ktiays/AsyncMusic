@@ -89,6 +89,8 @@ public:
     bool readInterleavedPCM16(int64_t frame, int count, int16_t* destination) const;
 
 private:
+    friend class SyncedRenderer;
+
     StreamBuffer(double sampleRate, int capacity, int64_t startFrame);
 
     int slot(int64_t frame) const {

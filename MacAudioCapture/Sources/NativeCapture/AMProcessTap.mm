@@ -141,7 +141,9 @@ OSStatus changed(AudioObjectID, UInt32, const AudioObjectPropertyAddress[], void
         @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
         @kAudioAggregateDeviceIsPrivateKey: @YES,
         @kAudioAggregateDeviceTapAutoStartKey: @NO,
-        @kAudioAggregateDeviceTapListKey: @[@{@kAudioSubTapUIDKey: uid, @kAudioSubTapDriftCompensationKey: @YES}],
+        // Tap-only aggregate devices have no separate hardware clock master; avoid a redundant
+        // Core Audio ASRC stage here since LiveAudioTimeline aligns timestamps to HostClock.
+        @kAudioAggregateDeviceTapListKey: @[@{@kAudioSubTapUIDKey: uid, @kAudioSubTapDriftCompensationKey: @NO}],
     };
     status = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)device, &_aggregate);
     if (status) return fail(status, @"Cannot open app audio input");

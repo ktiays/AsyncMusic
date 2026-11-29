@@ -360,6 +360,97 @@ void streamGapsFade() {
     CHECK(renderer->latestStats().gaps == 2, "gaps %d", renderer->latestStats().gaps);
 }
 
+void rendererPreservesHighFrequencies() {
+    const double rate = 48000;
+    const double frequency = 18000;
+    const int totalFrames = 48000;
+    Ref<StreamBuffer> buffer = Ref<StreamBuffer>::adopt(StreamBuffer::create(rate, totalFrames, 0));
+    std::vector<float> srcL(totalFrames), srcR(totalFrames);
+    for (int i = 0; i < totalFrames; ++i) {
+        const double phase = 2.0 * 3.14159265358979323846 * frequency * i / rate;
+        srcL[static_cast<size_t>(i)] = static_cast<float>(0.8 * std::sin(phase));
+        srcR[static_cast<size_t>(i)] = static_cast<float>(0.8 * std::cos(phase));
+    }
+    buffer->append(srcL.data(), srcR.data(), totalFrames);
+
+    Ref<SyncedRenderer> renderer = Ref<SyncedRenderer>::adopt(SyncedRenderer::create());
+    renderer->setClockMap(ClockMap::identity());
+    renderer->setPlayback(PlaybackState{15, 0, 0}, 1, RenderSourceKind::stream, buffer.get());
+
+    // Half-frame offset (t = 0.5) is the worst case for interpolation roll-off.
+    const int frames = 480;
+    int64_t host = 100'000'000 + static_cast<int64_t>(0.5e9 / rate);
+    std::vector<float> outL(frames), outR(frames);
+    double sumSquares = 0;
+    int count = 0;
+    for (int k = 0; k < 40; ++k) {
+        renderer->render(true, host, frames, rate, outL.data(), outR.data());
+        if (k >= 5) {
+            for (int i = 0; i < frames; ++i) {
+                sumSquares += static_cast<double>(outL[static_cast<size_t>(i)]) * outL[static_cast<size_t>(i)];
+                ++count;
+            }
+        }
+        host += 10'000'000;
+    }
+    const double rms = std::sqrt(sumSquares / count);
+    const double expectedRMS = 0.8 / std::sqrt(2.0);
+    const double gainDB = 20.0 * std::log10(rms / expectedRMS);
+    CHECK(std::abs(gainDB) < 0.05, "18 kHz gain %.4f dB at half-sample phase", gainDB);
+}
+
+void rendererSuppressesDownsampleAliasing() {
+    auto measureRMS = [](double sourceRate, double outputRate, double toneHz) {
+        const int totalFrames = static_cast<int>(sourceRate);
+        Ref<StreamBuffer> buffer = Ref<StreamBuffer>::adopt(StreamBuffer::create(sourceRate, totalFrames, 0));
+        std::vector<float> src(static_cast<size_t>(totalFrames));
+        for (int i = 0; i < totalFrames; ++i) {
+            src[static_cast<size_t>(i)] = static_cast<float>(0.8 * std::sin(2.0 * 3.14159265358979323846 * toneHz * i / sourceRate));
+        }
+        buffer->append(src.data(), src.data(), totalFrames);
+
+        Ref<SyncedRenderer> renderer = Ref<SyncedRenderer>::adopt(SyncedRenderer::create());
+        renderer->setClockMap(ClockMap::identity());
+        renderer->setPlayback(PlaybackState{16, 0, 0}, 1, RenderSourceKind::stream, buffer.get());
+
+        const int frames = static_cast<int>(outputRate / 100.0);  // 10 ms
+        int64_t host = 100'000'000;
+        std::vector<float> outL(static_cast<size_t>(frames)), outR(static_cast<size_t>(frames));
+        double sumSquares = 0;
+        int count = 0;
+        for (int k = 0; k < 40; ++k) {
+            renderer->render(true, host, frames, outputRate, outL.data(), outR.data());
+            if (k >= 5) {
+                for (int i = 0; i < frames; ++i) {
+                    sumSquares += static_cast<double>(outL[static_cast<size_t>(i)]) * outL[static_cast<size_t>(i)];
+                    ++count;
+                }
+            }
+            host += 10'000'000;
+        }
+        return std::sqrt(sumSquares / count);
+    };
+
+    const double expectedRMS = 0.8 / std::sqrt(2.0);
+    // 48 kHz -> 44.1 kHz: 15 kHz in-band passes cleanly; 23.9 kHz (above 44.1 kHz Nyquist) is attenuated.
+    const double pass48To44 = 20.0 * std::log10(measureRMS(48000, 44100, 15000) / expectedRMS);
+    const double stop48To44 = 20.0 * std::log10(std::max(measureRMS(48000, 44100, 23900), 1e-9) / expectedRMS);
+    CHECK(std::abs(pass48To44) < 0.05, "48k->44.1k 15kHz passband %.4f dB", pass48To44);
+    CHECK(stop48To44 < -50.0, "48k->44.1k 23.9kHz stopband %.1f dB", stop48To44);
+
+    // 96 kHz -> 44.1 kHz: 15 kHz passes cleanly; 29.1 kHz (which would alias to 15 kHz) is rejected.
+    const double pass96To44 = 20.0 * std::log10(measureRMS(96000, 44100, 15000) / expectedRMS);
+    const double alias96To44 = 20.0 * std::log10(std::max(measureRMS(96000, 44100, 29100), 1e-9) / expectedRMS);
+    CHECK(std::abs(pass96To44) < 0.05, "96k->44.1k 15kHz passband %.4f dB", pass96To44);
+    CHECK(alias96To44 < -80.0, "96k->44.1k 29.1kHz alias %.1f dB", alias96To44);
+
+    // 96 kHz -> 48 kHz: 15 kHz passes cleanly; 33 kHz (which would alias to 15 kHz) is rejected.
+    const double pass48 = 20.0 * std::log10(measureRMS(96000, 48000, 15000) / expectedRMS);
+    const double alias48 = 20.0 * std::log10(std::max(measureRMS(96000, 48000, 33000), 1e-9) / expectedRMS);
+    CHECK(std::abs(pass48) < 0.05, "96k->48k 15kHz passband %.4f dB", pass48);
+    CHECK(alias48 < -80.0, "96k->48k 33kHz alias %.1f dB", alias48);
+}
+
 void ringBufferConcurrency() {
     Ref<StreamBuffer> ring = Ref<StreamBuffer>::adopt(StreamBuffer::create(48000, 4096, 0));
     const int64_t total = 30'000'000;
@@ -1456,6 +1547,8 @@ int main() {
     run("stream: bit-exact from start", [] { streamPlaysBitExact(-1); });
     run("stream: bit-exact late join", [] { streamPlaysBitExact(7'300'000'000); });
     run("stream: gaps fade", streamGapsFade);
+    run("renderer: preserves high frequencies", rendererPreservesHighFrequencies);
+    run("renderer: suppresses downsample aliasing", rendererSuppressesDownsampleAliasing);
     run("ring buffer: concurrent writer", ringBufferConcurrency);
     run("protocol: golden bytes", protocolMatchesGoldenBytes);
     run("protocol: round trips", protocolRoundTrips);
